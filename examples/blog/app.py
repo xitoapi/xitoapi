@@ -1,7 +1,7 @@
 import os
 from typing import Annotated, Dict, List, Optional
 
-from xitoapi import Depends, HTTPException, Query, XitoAPI
+from xitoapi import Depends, HTTPException, XitoAPI
 from xitosql import Database, MySQLError
 
 from auth import CurrentAuthor, generate_token, get_current_author, get_db
@@ -65,6 +65,10 @@ def _total_pages(total: int, per_page: int) -> int:
     if total == 0:
         return 0
     return (total + per_page - 1) // per_page
+
+
+def _escape_like(term: str) -> str:
+    return term.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
 
 async def _sync_post_tags(tx, post_id: int, tags: List[str]) -> None:
@@ -353,7 +357,7 @@ async def list_posts(
     tag_val = tag.__val__().strip().lower() if has_tag == 1 else ""
 
     has_q = 1 if (q is not None and len(q.__val__().strip()) > 0) else 0
-    q_pattern = f"%{q.__val__().strip()}%" if has_q == 1 else "%"
+    q_pattern = f"%{_escape_like(q.__val__().strip())}%" if has_q == 1 else "%"
 
     count_rows = await database.fetch(
         """
@@ -458,29 +462,30 @@ async def update_post(
     author: AuthorDep,
     database: DBDep,
 ) -> PostDetail:
-    existing_rows = await database.fetch(
-        "SELECT id, author_id, slug, title, body, published FROM posts WHERE id = ? LIMIT 1",
-        post_id,
-    )
-    if not existing_rows:
-        raise HTTPException(404, "Post not found")
-    existing = existing_rows[0]
-    if existing.get_int("author_id") != author.id:
-        raise HTTPException(403, "Only the post author can edit this post")
-
-    new_slug = payload.slug.__val__().strip() if payload.slug is not None else existing.get_str("slug")
-    new_title = payload.title.__val__().strip() if payload.title is not None else existing.get_str("title")
-    new_body = payload.body.__val__().strip() if payload.body is not None else existing.get_str("body")
-    if not new_slug or not new_title or not new_body:
-        raise HTTPException(422, "slug, title, and body must not be empty")
-
-    was_published = existing.get_bool("published")
-    new_published = payload.published.__val__() if payload.published is not None else was_published
     new_tags = _clean_tags(payload.tags.__val__()) if payload.tags is not None else []
     replace_tags = payload.tags is not None
 
     try:
         async with database.transaction() as tx:
+            existing_rows = await tx.fetch(
+                "SELECT id, author_id, slug, title, body, published FROM posts WHERE id = ? LIMIT 1 FOR UPDATE",
+                post_id,
+            )
+            if not existing_rows:
+                raise HTTPException(404, "Post not found")
+            existing = existing_rows[0]
+            if existing.get_int("author_id") != author.id:
+                raise HTTPException(403, "Only the post author can edit this post")
+
+            new_slug = payload.slug.__val__().strip() if payload.slug is not None else existing.get_str("slug")
+            new_title = payload.title.__val__().strip() if payload.title is not None else existing.get_str("title")
+            new_body = payload.body.__val__().strip() if payload.body is not None else existing.get_str("body")
+            if not new_slug or not new_title or not new_body:
+                raise HTTPException(422, "slug, title, and body must not be empty")
+
+            was_published = existing.get_bool("published")
+            new_published = payload.published.__val__() if payload.published is not None else was_published
+
             if new_published and not was_published:
                 await tx.execute(
                     """

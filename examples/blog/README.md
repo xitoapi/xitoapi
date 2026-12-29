@@ -16,6 +16,7 @@ It goes beyond basic single-table CRUD to exercise how XitoAPI and `xitosql` beh
 - `auth.py` — `Depends`-based Bearer token lookup against MySQL and `get_db` dependency
 - `db.py` — `xitosql.Database` configuration from environment variables and startup DDL
 - `schema.sql` — standalone MySQL DDL reference
+- `smoke_test.sh` — end-to-end smoke test script covering all endpoints, auth, filters, comments, and error codes
 
 ## Prerequisites
 
@@ -52,6 +53,12 @@ build/blog
 ```
 
 Tables are created automatically on startup (`@app.on_event("startup")`). You can also load `examples/blog/schema.sql` manually if preferred.
+
+Run the smoke test script against the running server:
+
+```bash
+BASE_URL=http://127.0.0.1:8000 bash examples/blog/smoke_test.sh
+```
 
 ## Endpoints
 
