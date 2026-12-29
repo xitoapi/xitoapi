@@ -12,7 +12,7 @@
 
 XitoAPI is an async web framework with the API of [FastAPI](https://fastapi.tiangolo.com/), built on [Xito](https://github.com/fastapi-startkit/xito) and compiled to a native binary with [Codon](https://docs.exaloop.io/).
 
-During development, the same `app.py` runs on Python with FastAPI and Uvicorn, giving you reload on save and full access to Python tooling. For release, `xito build` compiles the app to a standalone native binary with Codon — supporting Codon's standard library, native C libraries, and compiled Xito packages — with no Python runtime needed at deploy time. Python packages that depend on the CPython runtime are not compiled into the standalone binary.
+`xito build` compiles `app.py` with Codon into a standalone native binary that includes its own HTTP/1.1 server — supporting Codon's standard library, native C libraries, and compiled Xito packages — and you run the binary directly with no Python runtime needed.
 
 ## Official Documentation
 
