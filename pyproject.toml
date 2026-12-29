@@ -41,4 +41,4 @@ module-name = ["xitoapi", "xitoapi_build"]
 
 # Until a release of Xito has the "xito.build" hook. Then require that release above.
 [tool.uv.sources]
-xito = { git = "https://github.com/fastapi-startkit/xito", rev = "0ab111213d1b3995b98b50b80b9acae6c0ced49c" }
+xito = { git = "https://github.com/fastapi-startkit/xito", rev = "558215fda0b1323b0acbff90003fd59a70990bf4" }
