@@ -32,6 +32,24 @@ class Sort:
         self.by = by
 
 
+def first() -> str:
+    return "first"
+
+
+def second() -> str:
+    return "second"
+
+
+class First:
+    def __init__(self):
+        self.name = "First"
+
+
+class Second:
+    def __init__(self):
+        self.name = "Second"
+
+
 def count() -> int:
     calls[0] += 1
     return calls[0]

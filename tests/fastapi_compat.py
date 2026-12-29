@@ -23,7 +23,7 @@ PATHS = """/started /query /query?s= /query?s=x&i=&tag= /query?s=x&s=y&i=1&i=2 /
 /query?s=x&more=a&more= /query?s=x&more /query?s=%C3%A9&%C3%A9=%F0%9F%98%80 /query?s=x&o=3&last=4
 /query?s=x&last=null /query?s=x&tags=3 /query?i=x&f=x&b=x&o=x&last=x&tag=x /required /required?tag=1.5&the-n=2
 /required?tag=x&tag=&n=3 /me /me?token=bob /me?token= /me?token=bob&size=99 /me?token=b&size=x /me?size=x
-/counts /counts /errors/x /errors/x?m=y /errors/1?q=1&m=y /maybe /maybe?name=q /maybe?name=
+/counts /counts /same-signature /errors/x /errors/x?m=y /errors/1?q=1&m=y /maybe /maybe?name=q /maybe?name=
 /classes /classes?size=3&by=z /classes?size=x /text /html /away /nothing /plain-dict /numbers /mismatch
 /converted /crash /teapot /empty-error /nope /tags /tags /tags/ /secret /slash /slash/ /files/a/b.txt /files/
 /two /users /docs /redoc /openapi.json /values/1/2/yes/a%20b /values/x/y/z/w""".split()
@@ -80,6 +80,10 @@ def requests():
     user = b'{"name": "a", "password": "hunter2"}'
     for path in ("/users/all", "/users/wrapped", "/gone", "/two", "/tags"):
         yield "POST", path, "application/json", user
+    for path in ("/things/1", "/things/x", "/things/2?q=a", "/things"):
+        for method in ("GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"):
+            for body in (b"", user, b"[" + user + b"]", b'["a", "b"]', b"[1]", b"{", b"null"):
+                yield method, path, "application/json", body
     for order in ('{"items": []}', '{"items": [{"name": "a"}]}', '{"items": [{}, 1]}',
                   '{"items": [{"name": "a"}], "buyer": {"name": "b", "password": "x"}}',
                   '{"items": [{"name": "a"}], "buyer": {"email": 1}}'):

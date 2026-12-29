@@ -7,11 +7,17 @@ import pathlib
 import sys
 import warnings
 
-import uvicorn
-from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response
-from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse, RedirectResponse
-from pydantic import BaseModel
-from pydantic_core import core_schema
+try:
+    import uvicorn
+    from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response
+    from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse, RedirectResponse
+    from pydantic import BaseModel
+    from pydantic_core import core_schema
+except ModuleNotFoundError as error:
+    if error.name not in ("fastapi", "pydantic", "pydantic_core", "uvicorn"):
+        raise
+    raise ModuleNotFoundError(f"no module named '{error.name}', which XitoAPI apps need to run on Python. "
+                              "Install it with: pip install 'xitoapi[dev]'", name=error.name) from None
 
 from xitoapi_build import App, BuildError, rewrite
 

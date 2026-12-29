@@ -133,6 +133,12 @@ def counts(a: Annotated[int, Depends(deps.count)], b: Annotated[int, Depends(dep
     return [b - a, c - a, d - a]
 
 
+@app.get("/same-signature")
+def same_signature(a: str = Depends(deps.first), b: str = Depends(deps.second), again: str = Depends(deps.first),
+                   c: deps.First = Depends(), d: deps.Second = Depends()) -> List[str]:
+    return [a, b, again, c.name, d.name]
+
+
 @app.get("/errors/{n}")
 def many_errors(q: int, x: Annotated[int, Depends(deps.needs_int)], n: int,
                 y: Annotated[int, Depends(deps.needs_int)]) -> int:
@@ -232,6 +238,26 @@ def two_get() -> str:
 @app.post("/two")
 def two_post() -> str:
     return "post"
+
+
+@app.put("/things/{n}")
+def put_thing(n: int, user: UserIn) -> UserOut:
+    return user
+
+
+@app.patch("/things/{n}", status_code=202)
+async def patch_thing(n: int, names: List[str], q: Optional[str] = None) -> Dict[str, int]:
+    return {name: n for name in names}
+
+
+@app.delete("/things/{n}", status_code=204)
+def delete_thing(n: int):
+    pass
+
+
+@app.delete("/things", response_model=List[UserOut])
+def delete_things(users: List[UserIn]):
+    return users
 
 
 if __name__ == "__main__":

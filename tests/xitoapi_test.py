@@ -113,6 +113,9 @@ class Compiled(Client):
         self.assertEqual(self.get("/maybe"), (200, True))
         self.assertEqual(self.get("/started"), (200, ["async", "sync"]))
 
+    def test_dependencies_with_one_signature_are_kept_apart(self):
+        self.assertEqual(self.get("/same-signature"), (200, ["first", "second", "first", "First", "Second"]))
+
     def test_errors_hide_details(self):
         for path in ("/crash", "/mismatch"):
             self.assertEqual(self.get(path), (500, b"Internal Server Error"))
@@ -124,6 +127,15 @@ class Compiled(Client):
         self.assertEqual((status, headers["allow"]), (405, "GET, HEAD"))
         self.assertEqual(self.ask("HEAD", "/tags")[0], 200)
         self.assertEqual(self.ask("POST", "/gone")[::2], (204, b""))
+
+    def test_put_patch_and_delete(self):
+        user = {"name": "a", "password": "hunter2"}
+        self.assertEqual(self.ask("PUT", "/things/1", user)[::2], (200, {"name": "a", "email": None}))
+        self.assertEqual(self.ask("PATCH", "/things/2", ["x", "y"])[::2], (202, {"x": 2, "y": 2}))
+        self.assertEqual(self.ask("DELETE", "/things/3")[::2], (204, b""))
+        self.assertEqual(self.ask("DELETE", "/things", [user])[::2], (200, [{"name": "a", "email": None}]))
+        self.assertEqual(self.errors(self.ask("PUT", "/things/x", {})[::2]),
+                         [("int_parsing", ["path", "n"]), ("missing", ["body", "name"]), ("missing", ["body", "password"])])
 
     def test_no_docs(self):
         for path in ("/docs", "/redoc", "/openapi.json"):
@@ -247,6 +259,21 @@ class Build(Client):
         self.write({"app.py": "from xito import Xito\napp = Xito()\nprint(len(app.routes))\n"})
         self.assertEqual(self.xito("build", "app.py"), (0, ""))
         self.assertEqual(subprocess.run([self.dir / "build/app"], capture_output=True).stdout, b"0\n")
+
+    def test_xito_apps_may_have_syntax_of_codon_alone(self):
+        self.write({"app.py": "from xito import Xito\nfrom C import getpid() -> i32\nfrom local import double\n"
+                              "print(getpid() > 0, double(2))\n",
+                    "local.py": "from C import abs(i32) -> i32 as c_abs\n"
+                                "def double[T](x: T) -> T:\n    return x * int(c_abs(i32(-2)))\n"})
+        self.assertEqual(self.xito("build", "app.py"), (0, ""))
+        self.assertEqual(subprocess.run([self.dir / "build/app"], capture_output=True).stdout, b"True 4\n")
+
+    def test_python_without_fastapi_says_what_to_install(self):
+        # -S leaves out the installed packages.
+        done = subprocess.run([sys.executable, "-S", "-c", "import xitoapi"], capture_output=True, text=True,
+                              env={**os.environ, "PYTHONPATH": str(ROOT)})
+        self.assertEqual(done.returncode, 1)
+        self.assertIn("pip install 'xitoapi[dev]'", done.stderr)
 
 
 class Names(unittest.TestCase):

@@ -137,6 +137,15 @@ class XitoAPI:
     def post(self, path: str, response_model: type = NoneType, status_code: int = 200, _route: Literal[str] = ""):
         return self._register("POST", path, response_model, status_code, _route)
 
+    def put(self, path: str, response_model: type = NoneType, status_code: int = 200, _route: Literal[str] = ""):
+        return self._register("PUT", path, response_model, status_code, _route)
+
+    def patch(self, path: str, response_model: type = NoneType, status_code: int = 200, _route: Literal[str] = ""):
+        return self._register("PATCH", path, response_model, status_code, _route)
+
+    def delete(self, path: str, response_model: type = NoneType, status_code: int = 200, _route: Literal[str] = ""):
+        return self._register("DELETE", path, response_model, status_code, _route)
+
     def _register(self, method: str, path: str, M: type, status_code: int, _route: Literal[str]):
         if _route == "":
             compile_error("this route did not go through 'xito build'")

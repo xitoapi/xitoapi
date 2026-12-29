@@ -5,7 +5,7 @@ from xito_cli import link
 
 from .functions import rewrite_functions
 from .models import flatten
-from .modules import App, BuildError
+from .modules import App, BuildError, uses_xitoapi
 
 __all__ = ["App", "BuildError", "prepare", "rewrite"]
 
@@ -18,9 +18,9 @@ def rewrite(app):
 
 def prepare(file, tmp, library):
     """What `xito build` calls. xito_cli.build describes the arguments and the result."""
-    app = App(file)
-    if not app.uses_xitoapi:
+    if not uses_xitoapi(file):
         return None
+    app = App(file)
     link(library, "xitoapi", pathlib.Path(__file__).resolve().parent.parent / "xitoapi" / "compiled")
     (library / "xito_build_required.codon").touch()
     names = []

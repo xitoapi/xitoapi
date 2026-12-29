@@ -190,6 +190,37 @@ class Module:
         return "".join(out) + self._data[at:].decode()
 
 
+# Finds imports in any text, also in one that only Codon can parse. More matches do no harm.
+_IMPORT = re.compile(r"(?:^|[;:])[ \t]*(?:from[ \t]*(\.*)[ \t]*([\w.]*)[ \t]+import\b[ \t]*(\([^)]*|[^\n;]*)"
+                     r"|import[ \t]+([^\n;]*))", re.M)
+
+
+def uses_xitoapi(file):
+    """Whether `file`, or a module of the app that it reaches, imports XitoAPI. It does not
+    parse them, because an app on Xito alone may have syntax that Python does not."""
+    file = pathlib.Path(file).resolve()
+    seen, left = set(), [file]
+    while left:
+        path = left.pop()
+        if path in seen:
+            continue
+        seen.add(path)
+        text = path.read_text("utf-8", errors="replace").replace("\\\n", " ")
+        for dots, package, names, modules in _IMPORT.findall(text):
+            base = path.parents[len(dots) - 1] if 0 < len(dots) <= len(path.parents) else file.parent
+            places = [part.split()[0].split(".") for part in modules.split(",") if part.split()]
+            if not modules:
+                start = package.split(".") if package else []
+                places = [start, *([*start, name] for name in re.findall(r"\w+", names))]
+            for place in places:
+                if not dots and place and place[0] == "xitoapi":
+                    return True
+                for n in range(len(place) + 1):
+                    target = base.joinpath(*place[:n])
+                    left += [found for found in (_file(target / "__init__"), n and _file(target)) if found]
+    return False
+
+
 class App:
     """The modules that `file` reaches by import. `sources` replaces the text of files,
     and `shown` is the directory in messages."""
@@ -264,15 +295,6 @@ class App:
             if base != self.root and self.root not in base.parents:
                 raise module.error(node, "import from outside the app's directory")
         return base.joinpath(*name.split(".")) if name else base
-
-    @property
-    def uses_xitoapi(self):
-        for module in self.modules.values():
-            names = [alias.name for node in module.nodes(ast.Import) for alias in node.names]
-            names += [node.module for node in module.nodes(ast.ImportFrom) if not node.level]
-            if any(name.split(".")[0] == "xitoapi" for name in names):
-                return True
-        return False
 
     def resolve(self, module, expression, at=None):
         """The symbol that a name or `a.b` stands for, or None if that is unclear."""

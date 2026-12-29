@@ -8,6 +8,7 @@ import unittest
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))
 from xitoapi_build import App, BuildError, rewrite
+from xitoapi_build.modules import uses_xitoapi
 
 HEAD = """\
 from typing import Annotated, Dict, List, Optional
@@ -56,6 +57,38 @@ class Case(unittest.TestCase):
         if line is not None:
             offset = HEAD.count("\n") if isinstance(files, str) else 0
             self.assertEqual(caught.exception.line - offset, line, str(caught.exception))
+
+
+class Uses(unittest.TestCase):
+    def uses(self, files):
+        with tempfile.TemporaryDirectory() as tmp:
+            for name, text in files.items():
+                path = pathlib.Path(tmp, name)
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(text, "utf-8")
+            return uses_xitoapi(pathlib.Path(tmp, "app.py"))
+
+    def test_finds_every_form_of_import(self):
+        for text in ("from xitoapi import XitoAPI", "import xitoapi", "import os, xitoapi as x", "x = 1; import xitoapi",
+                     "if True: import xitoapi", "try:\n\tfrom  xitoapi  import (\n  XitoAPI)", "import os, \\\n xitoapi",
+                     "from C import getpid() -> i32\nfrom xitoapi import XitoAPI"):
+            with self.subTest(text):
+                self.assertTrue(self.uses({"app.py": text}))
+
+    def test_follows_the_modules_of_the_app(self):
+        user = "from xitoapi import XitoAPI"
+        for files in ({"app.py": "import a", "a.py": user}, {"app.py": "from pkg import (\n  x,\n  a)", "pkg/a.py": user},
+                      {"app.py": "import pkg.a", "pkg/a.py": "from ..b import c", "b.py": user},
+                      {"app.py": "from C import getpid() -> i32\nimport a", "a.codon": user},
+                      {"app.py": "import pkg", "pkg/__init__.py": "from . import a", "pkg/a.py": user}):
+            with self.subTest(files):
+                self.assertTrue(self.uses(files))
+
+    def test_other_apps(self):
+        for files in ({"app.py": "from xito import Xito"}, {"app.py": "import xitoapi2\nxitoapi = 1 # import xitoapi"},
+                      {"app.py": "import a", "a.py": "import app", "b.py": "import xitoapi"}):
+            with self.subTest(files):
+                self.assertFalse(self.uses(files))
 
 
 class Modules(Case):
@@ -333,7 +366,7 @@ def other() -> Optional[int]: return 1
                 ("def f():\n    x: Annotated[int, Query()] = 1", "this use of Annotated", 2),
                 ("XitoAPI(lifespan=1)", "lifespan is not supported", 1),
                 ("app.add_middleware(1)", "app.add_middleware is not supported", 1),
-                ('@app.put("/")\ndef f(): pass', "app.put is not supported", 1),
+                ('@app.head("/")\ndef f(): pass', "app.head is not supported", 1),
                 ('@app.on_event("shutdown")\ndef f(): pass', 'only "startup"', 1),
                 ('@app.get("/", tags=["a"])\ndef f(): pass', "get(tags=...) is not supported", 1),
                 (route + "def f(x): pass", "the parameter x needs a type", 2),

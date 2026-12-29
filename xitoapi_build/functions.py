@@ -9,7 +9,7 @@ EXPORTS = {"BaseModel", "Depends", "HTMLResponse", "HTTPException", "JSON", "JSO
            "PlainTextResponse", "Query", "RedirectResponse", "Request", "Response", "XitoAPI"}
 RESPONSES = {f"xitoapi.{name}" for name in EXPORTS if name.endswith("Response")}
 _REPLACED = ("fastapi", "pydantic", "starlette", "uvicorn", "xito")
-_ROUTES = ("get", "post")
+_ROUTES = ("get", "post", "put", "patch", "delete")
 
 
 class _Type:
