@@ -132,6 +132,12 @@ class Compiled(Client):
         status, headers, body = self.ask("GET", "/unchanged")
         self.assertEqual((status, body), (304, b""))
         self.assertNotIn("content-type", headers)
+        status, headers, body = self.ask("GET", "/explicit-empty")
+        self.assertEqual((status, headers["content-type"], headers["x-custom"], body),
+                         (204, "text/plain", "yes", b""))
+        status, headers, body = self.ask("GET", "/explicit-unchanged")
+        self.assertEqual((status, headers["content-type"], headers["etag"], body),
+                         (304, "application/vnd.test", "123", b""))
 
     def test_put_patch_and_delete(self):
         user = {"name": "a", "password": "hunter2"}

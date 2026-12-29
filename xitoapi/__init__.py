@@ -10,6 +10,7 @@ import warnings
 try:
     import uvicorn
     from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response
+    from fastapi.datastructures import DefaultPlaceholder
     from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse, RedirectResponse
     from fastapi.routing import APIRoute
     from pydantic import BaseModel
@@ -37,17 +38,21 @@ class JSON:
         return core_schema.any_schema()
 
 
+class _EmptyResponse(Response):
+    media_type = None
+
+    def render(self, content) -> bytes:
+        return b""
+
+
 class _Route(APIRoute):
-    def get_route_handler(self):
-        original = super().get_route_handler()
-
-        async def handler(request):
-            response = await original(request)
-            if response.status_code < 200 or response.status_code in (204, 205, 304):
-                response.raw_headers = [(k, v) for k, v in response.raw_headers if k != b"content-type"]
-            return response
-
-        return handler
+    def __init__(self, *args, **kwargs):
+        status_code = kwargs.get("status_code")
+        response_class = kwargs.get("response_class")
+        if (status_code is not None and (status_code < 200 or status_code in (204, 205, 304))
+                and isinstance(response_class, DefaultPlaceholder)):
+            kwargs["response_class"] = _EmptyResponse
+        super().__init__(*args, **kwargs)
 
 
 class XitoAPI(FastAPI):

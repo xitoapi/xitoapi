@@ -5,7 +5,7 @@ from typing import Annotated, Dict, List, Optional
 from shop import deps
 from shop.models import Item, Order, Secret, UserIn, UserOut
 from xitoapi import (BaseModel, Depends, HTMLResponse, HTTPException, JSONResponse, PlainTextResponse,
-                     Query, RedirectResponse, Request, XitoAPI)
+                     Query, RedirectResponse, Request, Response, XitoAPI)
 
 app = XitoAPI()
 started: List[str] = []
@@ -188,6 +188,16 @@ def gone() -> None:
 @app.get("/unchanged", status_code=304)
 def unchanged() -> None:
     pass
+
+
+@app.get("/explicit-empty")
+def explicit_empty() -> Response:
+    return Response(status_code=204, headers={"Content-Type": "text/plain", "X-Custom": "yes"})
+
+
+@app.get("/explicit-unchanged")
+def explicit_unchanged() -> Response:
+    return Response(status_code=304, headers={"Content-Type": "application/vnd.test", "ETag": "123"})
 
 
 @app.get("/plain-dict")
