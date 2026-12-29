@@ -45,15 +45,6 @@ uv run xito build examples/shop.py    # creates build/shop
 build/shop
 ```
 
-## Development
-
-This requires [uv](https://docs.astral.sh/uv/).
-
-```bash
-scripts/test.sh                   # builds and runs every test
-uv run tests/fastapi_compat.py    # compares the binary with FastAPI
-```
-
 ## Contributing
 
 Contributions are welcome. Please open an issue to discuss a change before sending a pull request.
