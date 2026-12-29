@@ -2,7 +2,7 @@ import asyncio
 from typing import Annotated, Optional
 
 from shop.models import UserIn, UserOut
-from xitoapi import Depends, HTTPException, Request
+from xitoapi import Depends, HTTPException, Request, Response
 
 calls = [0]
 
@@ -66,3 +66,9 @@ def refuse() -> int:
 async def maybe_user(name: Optional[str] = None) -> Optional[UserOut]:
     if name is not None:
         return UserOut(name=name)
+
+
+def tag_response(response: Response) -> str:
+    response.headers["x-dep"] = "from-dep"
+    response.set_cookie("dep", "v1")
+    return "tagged"

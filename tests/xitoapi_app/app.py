@@ -5,7 +5,7 @@ from typing import Annotated, Dict, List, Optional
 from shop import deps
 from shop.models import Item, Order, Secret, UserIn, UserOut
 from xitoapi import (BaseModel, Depends, HTMLResponse, HTTPException, JSONResponse, PlainTextResponse,
-                     Query, RedirectResponse, Request, XitoAPI)
+                     Query, RedirectResponse, Request, Response, XitoAPI)
 
 app = XitoAPI()
 started: List[str] = []
@@ -258,6 +258,38 @@ def delete_thing(n: int):
 @app.delete("/things", response_model=List[UserOut])
 def delete_things(users: List[UserIn]):
     return users
+
+
+@app.get("/with-headers")
+def with_headers(response: Response, tag: str = Depends(deps.tag_response)) -> Dict[str, str]:
+    response.headers["X-Custom"] = "abc"
+    response.set_cookie("session", "123", httponly=True)
+    return {"tag": tag}
+
+
+@app.post("/with-body-headers", status_code=201)
+def with_body_headers(user: UserIn, response: Response) -> UserOut:
+    response.headers["x-user"] = user.name
+    response.status_code = 200
+    return user
+
+
+@app.get("/response-direct")
+def response_direct(response: Response):
+    response.headers["x-ignored"] = "nope"
+    return JSONResponse({"direct": True}, headers={"x-direct": "yes"})
+
+
+@app.get("/response-error")
+def response_error(response: Response):
+    response.headers["x-ignored"] = "nope"
+    raise HTTPException(400, "bad")
+
+
+@app.get("/delete-cookie")
+def remove_cookie(response: Response) -> Dict[str, bool]:
+    response.delete_cookie("session")
+    return {"cleared": True}
 
 
 if __name__ == "__main__":

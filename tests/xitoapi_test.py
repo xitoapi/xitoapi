@@ -141,6 +141,39 @@ class Compiled(Client):
         for path in ("/docs", "/redoc", "/openapi.json"):
             self.assertEqual(self.get(path)[0], 404)
 
+    def test_response_injection(self):
+        head = "GET /with-headers HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"
+        with connect(self.port) as s:
+            s.sendall(head.encode())
+            raw = b""
+            while chunk := s.recv(4096):
+                raw += chunk
+        header_block, _, body = raw.partition(b"\r\n\r\n")
+        status_line, *lines = header_block.decode().split("\r\n")
+        pairs = [(k.lower(), v) for line in lines for k, v in (line.split(": ", 1),)]
+        self.assertIn("200 OK", status_line)
+        self.assertIn(("x-dep", "from-dep"), pairs)
+        self.assertIn(("x-custom", "abc"), pairs)
+        cookies = [v for k, v in pairs if k == "set-cookie"]
+        self.assertEqual(cookies, ["dep=v1; Path=/; SameSite=lax", "session=123; HttpOnly; Path=/; SameSite=lax"])
+        self.assertEqual(json.loads(body), {"tag": "tagged"})
+
+        status, headers, body = self.ask("POST", "/with-body-headers", {"name": "ada", "password": "secret"})
+        self.assertEqual((status, headers["x-user"], body), (200, "ada", {"name": "ada", "email": None}))
+
+        status, headers, body = self.ask("GET", "/response-direct")
+        self.assertEqual((status, headers["x-direct"], body), (200, "yes", {"direct": True}))
+        self.assertNotIn("x-ignored", headers)
+
+        status, headers, body = self.ask("GET", "/response-error")
+        self.assertEqual((status, body), (400, {"detail": "bad"}))
+        self.assertNotIn("x-ignored", headers)
+
+        status, headers, body = self.ask("GET", "/delete-cookie")
+        self.assertEqual((status, body), (200, {"cleared": True}))
+        self.assertIn('session="";', headers["set-cookie"])
+        self.assertIn("Max-Age=0", headers["set-cookie"])
+
 
 class Build(Client):
     def setUp(self):

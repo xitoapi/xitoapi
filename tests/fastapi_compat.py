@@ -26,7 +26,8 @@ PATHS = """/started /query /query?s= /query?s=x&i=&tag= /query?s=x&s=y&i=1&i=2 /
 /counts /counts /same-signature /errors/x /errors/x?m=y /errors/1?q=1&m=y /maybe /maybe?name=q /maybe?name=
 /classes /classes?size=3&by=z /classes?size=x /text /html /away /nothing /plain-dict /numbers /mismatch
 /converted /crash /teapot /empty-error /nope /tags /tags /tags/ /secret /slash /slash/ /files/a/b.txt /files/
-/two /users /docs /redoc /openapi.json /values/1/2/yes/a%20b /values/x/y/z/w""".split()
+/two /users /docs /redoc /openapi.json /values/1/2/yes/a%20b /values/x/y/z/w
+/with-headers /response-direct /response-error""".split()
 
 TEXTS = ["", "0", "1", "-1", "+1", "--1", "007", "1.0", "1.", ".0", "1.5", "1e2", "1E400", "1_000", "1__0", "_1", "1_",
          "2.0_0", " 1 ", "\t1\n", "\u00a01", "\u0661", "0x10", "inf", "-Infinity", "nan", "NaN", "infinit", "1,5",
@@ -78,7 +79,7 @@ def requests():
         for body in (b"", b'{"name": "a", "password": "b"}', b"{", b"\xff"):
             yield "POST", "/users", kind, body
     user = b'{"name": "a", "password": "hunter2"}'
-    for path in ("/users/all", "/users/wrapped", "/gone", "/two", "/tags"):
+    for path in ("/users/all", "/users/wrapped", "/gone", "/two", "/tags", "/with-body-headers"):
         yield "POST", path, "application/json", user
     for path in ("/things/1", "/things/x", "/things/2?q=a", "/things"):
         for method in ("GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"):
@@ -103,8 +104,8 @@ def exchange(port, method, path, kind, body):
             data += chunk
     head, _, body = data.partition(b"\r\n\r\n")
     status, *lines = head.decode("latin-1").split("\r\n")
-    headers = dict(line.split(": ", 1) for line in lines)
-    return int(status.split()[1]), {k.lower(): v for k, v in headers.items() if k.lower() not in IGNORED}, body
+    headers = sorted((k.lower(), v) for line in lines for k, v in (line.split(": ", 1),) if k.lower() not in IGNORED)
+    return int(status.split()[1]), headers, body
 
 
 def same(ours, theirs):

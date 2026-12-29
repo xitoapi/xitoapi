@@ -93,7 +93,11 @@ class _Endpoint:
         if isinstance(value, Response):
             return value
         else:
-            return _answer(project(value, M), self.status_code)
+            status_code = scope.response.status_code if scope.response.status_code else self.status_code
+            response = _answer(project(value, M), status_code)
+            for name, header_value in scope.response.headers.items():
+                response.headers.append(name, header_value)
+            return response
 
 class _Register:
     app: Xito
