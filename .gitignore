@@ -1,0 +1,9 @@
+.codon/
+build/
+dist/
+__pycache__/
+.DS_Store
+.claude/
+.mcp.json
+.vscode/
+.venv/
