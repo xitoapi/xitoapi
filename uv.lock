@@ -290,8 +290,12 @@ wheels = [
 
 [[package]]
 name = "xito"
-version = "0.1.0"
-source = { git = "https://github.com/fastapi-startkit/xito?rev=ee5350e3df5560869d55ded3fb4fa012df42ccd6#ee5350e3df5560869d55ded3fb4fa012df42ccd6" }
+version = "0.2.0"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/e9/9e/9e7f6b85f6d0fd5eb5d592bff67cdb2cc0cfeb2d6410199f199bac133ba5/xito-0.2.0.tar.gz", hash = "sha256:32213a17c4a15749455f2c918777226ff0d375ec34693c7725e3105f027bef2f", size = 28685, upload-time = "2026-12-29T23:27:00.206Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/23/54/30c1ab81df27006e5edd8c252555366985ea31ad326c988ffdff065ecb57/xito-0.2.0-py3-none-any.whl", hash = "sha256:1aa1e44faeb34084ebb2fbfeb9c75c51c3adcd05feb1457dcc7517c3fd34c1de", size = 34737, upload-time = "2026-12-29T23:26:59.212Z" },
+]
 
 [[package]]
 name = "xitoapi"
@@ -318,7 +322,7 @@ requires-dist = [
     { name = "fastapi", marker = "extra == 'dev'", specifier = "==0.170.2" },
     { name = "pydantic", marker = "extra == 'dev'", specifier = "==2.14.4" },
     { name = "uvicorn", marker = "extra == 'dev'", specifier = "==0.58.0" },
-    { name = "xito", git = "https://github.com/fastapi-startkit/xito?rev=ee5350e3df5560869d55ded3fb4fa012df42ccd6" },
+    { name = "xito", specifier = ">=0.2.0" },
 ]
 provides-extras = ["dev"]
 
