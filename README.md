@@ -1,11 +1,11 @@
 <p align="center">
-    <img src="art/logo.svg" alt="XitoAPI" width="72" height="72">
+    <img src="https://raw.githubusercontent.com/xitoapi/xitoapi/main/art/logo.svg" alt="XitoAPI" width="72" height="72">
 </p>
 
 <p align="center">
-    <a href="pyproject.toml"><img src="https://img.shields.io/badge/python-%3E%3D3.11-3776AB.svg" alt="Python 3.11+"></a>
+    <a href="https://github.com/xitoapi/xitoapi/blob/main/pyproject.toml"><img src="https://img.shields.io/badge/python-%3E%3D3.11-3776AB.svg" alt="Python 3.11+"></a>
     <a href="https://github.com/xitoapi/xitoapi"><img src="https://img.shields.io/badge/status-in%20development-orange.svg" alt="In Development"></a>
-    <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="License"></a>
+    <a href="https://github.com/xitoapi/xitoapi/blob/main/LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="License"></a>
 </p>
 
 ## Introduction
@@ -18,7 +18,7 @@ XitoAPI is an async web framework with the API of [FastAPI](https://fastapi.tian
 
 Documentation for XitoAPI is available on the [XitoAPI website](https://xitoapi.github.io/).
 
-- [Example application](examples/shop.py)
+- [Example application](https://github.com/xitoapi/xitoapi/blob/main/examples/shop.py)
 - [Benchmark method and raw results](https://github.com/xitoapi/xitoapi-benchmark)
 
 ## Contributing
@@ -35,4 +35,4 @@ If you discover a security vulnerability within XitoAPI, please report it privat
 
 ## License
 
-XitoAPI is open-sourced software licensed under the [MIT license](LICENSE).
+XitoAPI is open-sourced software licensed under the [MIT license](https://github.com/xitoapi/xitoapi/blob/main/LICENSE).
