@@ -1,0 +1,292 @@
+"""Tests XitoAPI apps as programs, and what `xito build` says when it cannot make one.
+
+tests/fastapi_compat.py compares the same app with FastAPI."""
+import ast
+import json
+import os
+import pathlib
+import re
+import subprocess
+import sys
+import tempfile
+import textwrap
+import unittest
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+sys.path[:0] = [str(ROOT), str(ROOT / "tests")]
+from servers import connect, free_port, read_response, start, stop
+from xito_cli import codon
+from xitoapi_build.functions import EXPORTS
+
+HEAD = """\
+from typing import Annotated, Dict, List, Optional
+from xitoapi import BaseModel, Depends, HTTPException, JSON, Query, Request, XitoAPI
+app = XitoAPI()
+"""
+
+
+class Client(unittest.TestCase):
+    def ask(self, method, path, body=None, kind="application/json"):
+        """Returns (status, headers, body as JSON or bytes)."""
+        data = body if isinstance(body, bytes) else b"" if body is None else json.dumps(body).encode()
+        head = f"{method} {path} HTTP/1.1\r\nHost: x\r\nContent-Type: {kind}\r\nContent-Length: {len(data)}\r\n\r\n"
+        with connect(self.port) as s, s.makefile("rb") as f:
+            s.sendall(head.encode() + data)
+            status, headers, answer = read_response(f, method == "HEAD")
+        if headers.get("content-type") == "application/json" and answer:
+            return status, headers, json.loads(answer)
+        return status, headers, answer
+
+    def get(self, path):
+        status, _, body = self.ask("GET", path)
+        return status, body
+
+    def post(self, path, body=None):
+        status, _, answer = self.ask("POST", path, body)
+        return status, answer
+
+    def errors(self, answer):
+        self.assertEqual(answer[0], 422)
+        return [(error["type"], error["loc"]) for error in answer[1]["detail"]]
+
+
+class Compiled(Client):
+    """tests/xitoapi_app, built by scripts/test.sh."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.port = free_port()
+        cls.proc = start([ROOT / "build/xitoapi_app", str(cls.port), "1"], cls.port)
+
+    @classmethod
+    def tearDownClass(cls):
+        stop(cls.proc)
+
+    def test_private_fields_never_leave(self):
+        user = {"name": "a", "password": "hunter2", "key": "k"}
+        for path in ("/users", "/users/all", "/users/wrapped"):
+            with self.subTest(path):
+                status, body = self.post(path, user)
+                self.assertEqual(status, 200)
+                self.assertIn('"name"', json.dumps(body))
+                self.assertNotRegex(json.dumps(body), "password|hunter2|key")
+        self.assertNotRegex(json.dumps(self.get("/secret")), "password|hunter2|key")
+
+    def test_parameters(self):
+        self.assertEqual(self.get("/query?s=a+b&i=1&i=2&tag=1&tag=2&%C3%A9=x"),
+                         (200, "a b 2 1.0 False None x [1, 2] None 3"))
+        self.assertEqual(self.get("/values/%201_0%20/1e2/yes/a%20b")[1],
+                         {"i": "10", "f": "100.0", "b": "True", "s": "a b", "raw": "a b"})
+        self.assertEqual(self.errors(self.get("/query?i=x&tag=1&tag=x")),
+                         [("missing", ["query", "s"]), ("int_parsing", ["query", "i"]), ("int_parsing", ["query", "tag", 1])])
+        self.assertEqual(self.errors(self.get("/required")), [("missing", ["query", "tag"]), ("missing", ["query", "the-n"])])
+
+    def test_whole_numbers_past_64_bits_are_rejected(self):
+        for number in (2**63, -2**63 - 1, 10**30):
+            with self.subTest(number):
+                self.assertEqual(self.errors(self.get(f"/query?s=a&i={number}")), [("int_parsing_size", ["query", "i"])])
+                self.assertEqual(self.post("/everything", {"i": number, "f": 1, "b": True, "s": ""}),
+                                 (400, {"detail": "There was an error parsing the body"}))
+
+    def test_bodies(self):
+        full = {"i": "1", "f": 2, "b": "on", "s": "é", "items": [1.0], "names": {"a": 1}, "part": {"name": "p"}, "x": 1}
+        status, body = self.post("/everything", full)
+        self.assertEqual((status, body["i"], body["f"], body["b"], body["items"]), (201, 1, 2.0, True, [1]))
+        self.assertNotIn("x", body)
+        self.assertEqual(self.errors(self.post("/everything", {"i": None, "f": "x", "b": 2, "items": [1, "y"]})),
+                         [("int_type", ["body", "i"]), ("float_parsing", ["body", "f"]), ("bool_parsing", ["body", "b"]),
+                          ("missing", ["body", "s"]), ("int_parsing", ["body", "items", 1])])
+        self.assertEqual(self.errors(self.post("/users")), [("missing", ["body"])])
+        self.assertEqual(self.errors(self.post("/users", b"{")), [("json_invalid", ["body", 1])])
+        self.assertEqual(self.post("/optional"), (200, None))
+
+    def test_defaults_are_not_shared(self):
+        for _ in range(3):
+            self.assertEqual(self.get("/tags"), (200, ["mine"]))
+            self.assertEqual(self.post("/order", {"items": [{"name": "a"}]})[1]["items"][0]["tags"].__len__(), 1)
+
+    def test_dependencies(self):
+        self.assertEqual(self.get("/counts"), (200, [0, 1, 0]))
+        self.assertEqual(self.get("/me?token=bob")[0], 200)
+        status, headers, body = self.ask("GET", "/me?token=bob&size=99")
+        self.assertEqual((status, headers["x-reason"], body), (400, "size", {"detail": {"size": 99, "max": 50}}))
+        self.assertEqual(self.get("/maybe"), (200, True))
+        self.assertEqual(self.get("/started"), (200, ["async", "sync"]))
+
+    def test_dependencies_with_one_signature_are_kept_apart(self):
+        self.assertEqual(self.get("/same-signature"), (200, ["first", "second", "first", "First", "Second"]))
+
+    def test_errors_hide_details(self):
+        for path in ("/crash", "/mismatch"):
+            self.assertEqual(self.get(path), (500, b"Internal Server Error"))
+        self.assertEqual(self.get("/teapot"), (418, {"detail": "I'm a Teapot"}))
+        self.assertEqual(self.get("/nope"), (404, {"detail": "Not Found"}))
+
+    def test_methods(self):
+        status, headers, _ = self.ask("PUT", "/tags")
+        self.assertEqual((status, headers["allow"]), (405, "GET, HEAD"))
+        self.assertEqual(self.ask("HEAD", "/tags")[0], 200)
+        self.assertEqual(self.ask("POST", "/gone")[::2], (204, b""))
+
+    def test_put_patch_and_delete(self):
+        user = {"name": "a", "password": "hunter2"}
+        self.assertEqual(self.ask("PUT", "/things/1", user)[::2], (200, {"name": "a", "email": None}))
+        self.assertEqual(self.ask("PATCH", "/things/2", ["x", "y"])[::2], (202, {"x": 2, "y": 2}))
+        self.assertEqual(self.ask("DELETE", "/things/3")[::2], (204, b""))
+        self.assertEqual(self.ask("DELETE", "/things", [user])[::2], (200, [{"name": "a", "email": None}]))
+        self.assertEqual(self.errors(self.ask("PUT", "/things/x", {})[::2]),
+                         [("int_parsing", ["path", "n"]), ("missing", ["body", "name"]), ("missing", ["body", "password"])])
+
+    def test_no_docs(self):
+        for path in ("/docs", "/redoc", "/openapi.json"):
+            self.assertEqual(self.get(path)[0], 404)
+
+
+class Build(Client):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.dir = pathlib.Path(tmp.name).resolve()
+
+    def write(self, files):
+        if isinstance(files, str):
+            files = {"app.py": HEAD + textwrap.dedent(files)}
+        for name, text in files.items():
+            (self.dir / name).parent.mkdir(parents=True, exist_ok=True)
+            (self.dir / name).write_text(text, "utf-8")
+
+    def xito(self, *args):
+        done = subprocess.run([sys.executable, "-m", "xito_cli", *args], cwd=self.dir, capture_output=True,
+                              env={**os.environ, "PYTHONPATH": str(ROOT)})
+        return done.returncode, re.sub(r"\x1b\[[0-9;]*m", "", done.stderr.decode())
+
+    def fails(self, files, *messages):
+        self.write(files)
+        code, errors = self.xito("check", "app.py")
+        self.assertNotEqual(code, 0, errors)
+        self.assertNotIn(".tmp", errors)
+        for message in messages:
+            self.assertIn(message, errors)
+
+    def serve(self, files):
+        self.write(files)
+        code, errors = self.xito("build", "app.py")
+        self.assertEqual(code, 0, errors)
+        self.port = free_port()
+        proc = start([self.dir / "build/app", str(self.port)], self.port)
+        self.addCleanup(stop, proc)
+
+    def test_plain_codon_build_fails(self):
+        def compile():
+            done = subprocess.run([codon(), "build", "-o", self.dir / "out", self.dir / "app.py"],
+                                  cwd=self.dir, capture_output=True)
+            self.assertNotEqual(done.returncode, 0)
+            return done.stderr.decode()
+
+        self.write({"app.py": "from xitoapi import XitoAPI\napp = XitoAPI()\n"})
+        self.assertIn("xitoapi", compile())
+        (self.dir / "xitoapi").symlink_to(ROOT / "xitoapi")
+        self.assertIn("build a XitoAPI app with 'xito build', not with 'codon build'", compile())
+
+    def test_errors_name_the_original_file_and_line(self):
+        self.fails('@app.get("/")\ndef f(n: int) -> int:\n    return n + "x"\n', "app.py:6 ", "unsupported operand")
+        self.fails({"app.py": "from pkg.a import app\n",
+                    "pkg/a.py": HEAD + 'class A(BaseModel):\n    x: int\nclass B(A):\n    def f(self): return self.y\n'
+                                       '@app.get("/")\ndef g() -> B:\n    return B(x=B(x=1).f())\n'}, "pkg/a.py:7 ", "'y'")
+
+    def test_what_cannot_compile(self):
+        route = '@app.get("/")\n'
+        for text, message in {
+            "def make(n: int):\n    def d() -> int: return n\n    return d\nd = make(1)\n"
+            + route + "def f(n: int = Depends(d)): pass": "only a top-level function or a class",
+            "class A:\n    def go(self) -> int: return 1\na = A()\n"
+            + route + "def f(n: int = Depends(a.go)): pass": "error",
+            "class A:\n    def __call__(self) -> int: return 1\na = A()\n"
+            + route + "def f(n: int = Depends(a)): pass": "only a top-level function or a class",
+            "from datetime import datetime\nclass A(BaseModel):\n    at: datetime\n"
+            '@app.post("/")\ndef f(a: A): pass': "a model field or body must be a str, int, float, bool",
+            route + "def f(n: Dict[str, int] = Query()): pass": "a path or query parameter must be",
+            "def f(): pass\napp.get('/')(f)": "this route did not go through 'xito build'",
+            '@app.post("/")\ndef f(b: dict): pass': "app.py:5: error: b: dict needs the types inside it",
+        }.items():
+            with self.subTest(text):
+                self.fails(text, message)
+
+    def test_app_of_several_files(self):
+        files = {
+            "app.py": "import sys\nfrom xitoapi import XitoAPI\nimport shop.routes as routes\n"
+                      "from shop.db import name\napp = XitoAPI()\n@app.get('/')\ndef f():\n"
+                      "    return routes.label(name)\napp.run(port=int(sys.argv[1]))\n",
+            "shop/routes.py": "from .db import name\ndef label(x: str):\n    return {'é': x + name}\n",
+            "shop/db.py": "name = 'ü'\n",
+        }
+        self.serve(files)
+        self.assertEqual(self.get("/"), (200, {"é": "üü"}))
+        for name, text in files.items():
+            self.assertEqual((self.dir / name).read_text("utf-8"), text)
+        self.assertEqual(sorted(p.name for p in self.dir.iterdir()), ["app.py", "build", "shop"])
+
+    def test_lowercase_types_and_json(self):
+        self.serve("""
+            import sys
+            class Node(BaseModel):
+                value: int
+                extra: JSON
+                children: list["Node"] = []
+                names: dict[str, str | None] = {}
+            @app.post("/")
+            def f(node: Node, q: list[str] = Query([])):
+                return {"count": JSON(len(node.children)), "extra": node.extra, "q": JSON(len(q))}
+            @app.post("/tree")
+            def g(node: Node) -> Node:
+                return Node(value=1, extra=JSON("x"), children=[node])
+            app.run(port=int(sys.argv[1]))
+            """)
+        node = {"value": 1, "extra": {"a": [1, None]}, "names": {"a": None}}
+        self.assertEqual(self.post("/", {**node, "children": [node]}),
+                         (200, {"count": 1, "extra": {"a": [1, None]}, "q": 0}))
+        self.assertEqual(self.post("/?q=a&q=b", node)[1]["q"], 2)
+        self.assertEqual(self.post("/tree", node)[1]["children"], [{**node, "children": []}])
+
+    def test_failed_startup_stops_the_program(self):
+        self.write('@app.on_event("startup")\nasync def f():\n    raise ValueError("no database")\napp.run(port=0)\n')
+        self.assertEqual(self.xito("build", "app.py")[0], 0)
+        done = subprocess.run([self.dir / "build/app"], capture_output=True, timeout=5)
+        self.assertNotEqual(done.returncode, 0)
+        self.assertIn("no database", done.stderr.decode())
+
+    def test_plain_xito_apps_build_as_before(self):
+        self.write({"app.py": "from xito import Xito\napp = Xito()\nprint(len(app.routes))\n"})
+        self.assertEqual(self.xito("build", "app.py"), (0, ""))
+        self.assertEqual(subprocess.run([self.dir / "build/app"], capture_output=True).stdout, b"0\n")
+
+    def test_xito_apps_may_have_syntax_of_codon_alone(self):
+        self.write({"app.py": "from xito import Xito\nfrom C import getpid() -> i32\nfrom local import double\n"
+                              "print(getpid() > 0, double(2))\n",
+                    "local.py": "from C import abs(i32) -> i32 as c_abs\n"
+                                "def double[T](x: T) -> T:\n    return x * int(c_abs(i32(-2)))\n"})
+        self.assertEqual(self.xito("build", "app.py"), (0, ""))
+        self.assertEqual(subprocess.run([self.dir / "build/app"], capture_output=True).stdout, b"True 4\n")
+
+    def test_python_without_fastapi_says_what_to_install(self):
+        # -S leaves out the installed packages.
+        done = subprocess.run([sys.executable, "-S", "-c", "import xitoapi"], capture_output=True, text=True,
+                              env={**os.environ, "PYTHONPATH": str(ROOT)})
+        self.assertEqual(done.returncode, 1)
+        self.assertIn("pip install 'xitoapi[dev]'", done.stderr)
+
+
+class Names(unittest.TestCase):
+    def test_both_sides_have_the_same_names(self):
+        python = ast.parse((ROOT / "xitoapi/__init__.py").read_text())
+        listed = next(ast.literal_eval(node.value) for node in python.body
+                      if isinstance(node, ast.Assign) and node.targets[0].id == "__all__")
+        compiled = ast.parse((ROOT / "xitoapi/compiled/__init__.py").read_text())
+        names = {alias.asname or alias.name for node in ast.walk(compiled)
+                 if isinstance(node, ast.ImportFrom) for alias in node.names}
+        self.assertEqual(set(listed), EXPORTS)
+        self.assertLessEqual(EXPORTS, names)
+
+
+if __name__ == "__main__":
+    unittest.main()

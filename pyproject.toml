@@ -1,0 +1,44 @@
+[project]
+name = "xitoapi"
+version = "0.1.0"
+description = "FastAPI's API, compiled to a native binary with Codon."
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+keywords = ["codon", "web", "framework", "async", "http", "server", "fastapi", "xito"]
+authors = [{ name = "Bedram Tamang" }]
+requires-python = ">=3.11"
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Developers",
+    "Operating System :: MacOS",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Topic :: Internet :: WWW/HTTP :: HTTP Servers",
+]
+dependencies = ["xito"]
+
+[project.optional-dependencies]
+dev = ["fastapi==0.170.2", "pydantic==2.14.4", "uvicorn==0.58.0"]
+
+[project.entry-points."xito.build"]
+xitoapi = "xitoapi_build:prepare"
+
+[project.urls]
+Repository = "https://github.com/xitoapi/xitoapi"
+Issues = "https://github.com/xitoapi/xitoapi/issues"
+
+[dependency-groups]
+dev = ["xitoapi[dev]"]
+
+[build-system]
+requires = ["uv_build>=0.8.14,<0.12"]
+build-backend = "uv_build"
+
+[tool.uv.build-backend]
+module-root = ""
+module-name = ["xitoapi", "xitoapi_build"]
+
+# Until a release of Xito has the "xito.build" hook. Then require that release above.
+[tool.uv.sources]
+xito = { git = "https://github.com/fastapi-startkit/xito", rev = "0ab111213d1b3995b98b50b80b9acae6c0ced49c" }
