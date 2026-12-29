@@ -6,6 +6,7 @@ import json
 import os
 import pathlib
 import re
+import signal
 import subprocess
 import sys
 import tempfile
@@ -254,6 +255,41 @@ class Build(Client):
         done = subprocess.run([self.dir / "build/app"], capture_output=True, timeout=5)
         self.assertNotEqual(done.returncode, 0)
         self.assertIn("no database", done.stderr.decode())
+
+    def test_shutdown_hooks_run_in_order(self):
+        log = self.dir / "shutdown.log"
+        self.write("""
+            import asyncio
+            import sys
+            log_path = sys.argv[2]
+            @app.on_event("shutdown")
+            async def first():
+                await asyncio.sleep(0.02)
+                with open(log_path, "a") as f:
+                    f.write("async\\n")
+            @app.on_event("shutdown")
+            def second():
+                with open(log_path, "a") as f:
+                    f.write("sync\\n")
+            @app.get("/")
+            def ok() -> str:
+                return "ok"
+            app.run(port=int(sys.argv[1]))
+            """)
+        code, errors = self.xito("build", "app.py")
+        self.assertEqual(code, 0, errors)
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            with self.subTest(sig=sig.name):
+                if log.exists():
+                    log.unlink()
+                port = free_port()
+                proc = start([self.dir / "build/app", str(port), str(log)], port)
+                self.addCleanup(stop, proc)
+                self.port = port
+                self.assertEqual(self.get("/"), (200, "ok"))
+                proc.send_signal(sig)
+                self.assertEqual(proc.wait(timeout=5), 0)
+                self.assertEqual(log.read_text().splitlines(), ["async", "sync"])
 
     def test_plain_xito_apps_build_as_before(self):
         self.write({"app.py": "from xito import Xito\napp = Xito()\nprint(len(app.routes))\n"})
