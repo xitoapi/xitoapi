@@ -21,30 +21,6 @@ Documentation for XitoAPI is available on the [XitoAPI website](https://xitoapi.
 - [Example application](examples/shop.py)
 - [Benchmark method and raw results](https://github.com/xitoapi/xitoapi-benchmark)
 
-## Quick Start
-
-XitoAPI is not published on PyPI yet. Install it from a clone using [uv](https://docs.astral.sh/uv/) and Python 3.11 or later:
-
-```bash
-git clone https://github.com/xitoapi/xitoapi.git
-cd xitoapi
-uv sync --extra dev
-```
-
-Run the example app during development (served by FastAPI and Uvicorn, with reload):
-
-```bash
-uv run python examples/shop.py
-```
-
-Check and compile it to a native binary for release:
-
-```bash
-uv run xito check examples/shop.py    # reports what would stop a build
-uv run xito build examples/shop.py    # creates build/shop
-build/shop
-```
-
 ## Contributing
 
 Contributions are welcome. Please open an issue to discuss a change before sending a pull request.
