@@ -185,6 +185,11 @@ def gone() -> None:
     pass
 
 
+@app.get("/unchanged", status_code=304)
+def unchanged() -> None:
+    pass
+
+
 @app.get("/plain-dict")
 def plain_dict():
     return {"é": [1.5, 1e20, 1e-7, 100.0]}

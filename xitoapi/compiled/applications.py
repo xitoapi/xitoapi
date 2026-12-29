@@ -22,7 +22,7 @@ def _answer(value: JSON, status_code: int, headers: Optional[Dict[str, str]] = N
     text = _json.dumps(value, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
     if _has_body(status_code):
         return Response(text, status_code, headers, "application/json")
-    return Response(None, status_code, headers, "application/json")
+    return Response(None, status_code, headers)
 
 def _has_body(status_code: int) -> bool:
     return status_code >= 200 and status_code not in (204, 205, 304)
