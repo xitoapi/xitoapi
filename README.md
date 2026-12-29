@@ -14,19 +14,6 @@ XitoAPI is an async web framework with the API of [FastAPI](https://fastapi.tian
 
 `xito build` compiles `app.py` with Codon into a standalone native binary that includes its own HTTP/1.1 server — supporting Codon's standard library, native C libraries, and compiled Xito packages — and you run the binary directly with no Python runtime needed.
 
-## Installation
-
-```bash
-pip install xitoapi
-```
-
-Compile and run an application as a native binary:
-
-```bash
-xito build app.py
-./build/app
-```
-
 ## Official Documentation
 
 Documentation for XitoAPI is available on the [XitoAPI website](https://xitoapi.github.io/).

@@ -1,6 +1,6 @@
 #!/bin/bash
 set -euo pipefail
-cd "$(dirname "$0")"
+cd "$(dirname "$0")/.."
 
 DRY_RUN=0
 BUMP_TYPE=""
@@ -10,11 +10,11 @@ fail() { echo "❌ $1" >&2; exit 1; }
 for arg in "$@"; do
   case "$arg" in
     --dry-run) DRY_RUN=1 ;;
-    patch | minor | major)
-      [ -z "$BUMP_TYPE" ] || fail "Usage: ./release.sh [--dry-run] [patch|minor|major]"
-      BUMP_TYPE="$arg"
+    --patch | --minor | --major)
+      [ -z "$BUMP_TYPE" ] || fail "Usage: ./bin/release.sh [--dry-run] [--patch|--minor|--major]"
+      BUMP_TYPE="${arg#--}"
       ;;
-    *) fail "Usage: ./release.sh [--dry-run] [patch|minor|major]" ;;
+    *) fail "Usage: ./bin/release.sh [--dry-run] [--patch|--minor|--major]" ;;
   esac
 done
 BUMP_TYPE=${BUMP_TYPE:-patch}
