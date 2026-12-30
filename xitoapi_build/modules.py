@@ -68,7 +68,9 @@ class Module:
         self._data = data
         self._edits = []
         self._bindings = {}
-        self.parents = {child: node for node in ast.walk(self.tree) for child in ast.iter_child_nodes(node)}
+        self._nodes = {}
+        self._all = list(ast.walk(self.tree))
+        self.parents = {child: node for node in self._all for child in ast.iter_child_nodes(node)}
 
     @property
     def is_codon(self):
@@ -88,7 +90,9 @@ class Module:
         return BuildError(self.name, self.line(node), message)
 
     def nodes(self, *kinds):
-        return [node for node in ast.walk(self.tree) if isinstance(node, kinds)]
+        if kinds not in self._nodes:
+            self._nodes[kinds] = [node for node in self._all if isinstance(node, kinds)]
+        return self._nodes[kinds]
 
     # Names
 
@@ -521,7 +525,7 @@ class Library(App):
     def _member(self, package, name, seen):
         path = self.find(None, 0, ".".join(package))
         found = self._global(self._module(path), name, seen) if path else None
-        if found and not found.external.startswith("builtins."):
+        if found and found.external != f"builtins.{name}":
             return found
         inner = (*package, name)
         if self.find(None, 0, ".".join(inner)) or self.root.joinpath(*inner).is_dir():

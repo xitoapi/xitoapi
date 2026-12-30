@@ -1,5 +1,7 @@
 """Turns an XitoAPI app into source that Codon compiles, with every line where it was."""
+import os
 import pathlib
+import shutil
 import tempfile
 
 from xito_cli import link
@@ -23,19 +25,26 @@ def check(file):
         rewrite(App(file, library=Installed(pathlib.Path(tmp).resolve())))
 
 
-def _replace(library, path, source):
-    """Puts a changed copy where Codon finds the file of a package. What is there is a link to
-    the installed file, or in a linked directory, so writing to it would change the package."""
-    for folder in reversed(path.relative_to(library).parents):
-        place = library / folder
-        if place.is_symlink():
-            target = place.resolve()
-            place.unlink()
-            place.mkdir()
-            for item in target.iterdir():
-                (place / item.name).symlink_to(item)
-    path.unlink()
-    path.write_bytes(source.encode())
+def _copy(library, name):
+    """Replaces the links to the source files of a package with copies, and returns (copy,
+    original) pairs. All of them, because Codon follows a link: a file that stays one would
+    import the original of its neighbors."""
+    package = library / name
+    files = [pathlib.Path(folder, file) for folder, _, names in os.walk(package, followlinks=True) for file in names]
+    originals = {file: file.resolve() for file in files or [package]}
+    if package.is_symlink():
+        package.unlink()
+    else:
+        shutil.rmtree(package)
+    copies = []
+    for file, original in originals.items():
+        file.parent.mkdir(parents=True, exist_ok=True)
+        if original.suffix in (".py", ".codon"):
+            shutil.copyfile(original, file)
+            copies.append((file, original))
+        else:
+            file.symlink_to(original)
+    return copies
 
 
 def prepare(file, tmp, library):
@@ -51,7 +60,9 @@ def prepare(file, tmp, library):
         copy.parent.mkdir(parents=True, exist_ok=True)
         copy.write_bytes(source.encode())
         names.append((copy, app.modules[path].name))
-    for module, source in flatten_packages(app):
-        _replace(library, module.path, source)
-        names.append((module.path, module.name))
+    changed = flatten_packages(app)
+    for name in {module.path.relative_to(library).parts[0] for module, _ in changed}:
+        names += _copy(library, name)
+    for module, source in changed:
+        module.path.write_bytes(source.encode())
     return tmp / "app" / app.file.name, names

@@ -122,8 +122,8 @@ def _unsupported(app, symbol):
 
 def not_created(app, symbol):
     """Why Depends cannot create an object of this class, if a class from an installed package
-    is the reason. Codon would leave a field that nothing sets empty, without an error."""
-    fields, unclear, installed = {}, None, False
+    is the reason. Without an __init__, a field would hold what was in memory, even with a default."""
+    field, unclear, installed = None, None, False
     waiting, seen = [symbol], set()
     while waiting:
         symbol = waiting.pop(0)
@@ -136,7 +136,7 @@ def not_created(app, symbol):
                 return None
             if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) \
                     and ast.unparse(_name(node.annotation)).split(".")[-1] not in ("type", "ClassVar", "Literal"):
-                fields.setdefault(node.target.id, node.value)
+                field = field or node.target.id
         for base in symbol.node.bases:
             parent = app.definition(app.resolve(symbol.module, _name(base), symbol.node))
             if parent and (parent.external or isinstance(parent.node, ast.ClassDef)):
@@ -145,9 +145,8 @@ def not_created(app, symbol):
                 unclear = unclear or ast.unparse(base)
     if unclear:
         return f"cannot tell what its base class {unclear} is, so it needs an __init__"
-    unset = next((name for name, value in fields.items() if value is None), None)
-    if installed and unset:
-        return f"it has no __init__, so nothing would set its field {unset}"
+    if installed and field:
+        return f"it has no __init__, so nothing would set its field {field}"
     return None
 
 

@@ -386,7 +386,8 @@ class Packages(Case):
         self.assertIn(f"from media_library.schemas import LIMIT as {name}~", out)
         self.assertIn("class VideoOut(_xito_BaseModel):", out)
         self.assertIn("def __init__(self, *, id: int, tags: List[str] = List[str](), "
-                      f"limit: int = {name}, seconds: int):", out)
+                      "limit: int = _xito_VideoOut_limit, seconds: int):", out)
+        self.assertIn(f"_xito_VideoOut_limit: int = {name}~", out)
         nested = self.rewrite({"app.py": "from a.b import C\n",
                                "a/b.py": "from media_library.schemas import Album\nclass C(Album): pass\n"})["a/b.py"]
         self.assertIn("from media_library.schemas import MediaOut as _xito_media_library_schemas_MediaOut", nested)
@@ -426,9 +427,11 @@ class Packages(Case):
             for path, shown in changed.items():
                 self.assertFalse(path.is_symlink())
                 self.assertIn(shown, sources)
-                self.assertEqual(path.read_text("utf-8").count("\n"), sources[shown].decode().count("\n"))
-            return {path.relative_to(root / "lib").as_posix(): path.read_text("utf-8").replace("\r", "~")
-                    for path in changed}
+                self.assertEqual(path.read_bytes().count(b"\n"), sources[shown].count(b"\n"))
+            for package in {path.relative_to(root / "lib").parts[0] for path in changed} - {"xitoapi"}:
+                self.assertFalse([path for path in (root / "lib" / package).rglob("*") if path.is_symlink()])
+            return {path.relative_to(root / "lib").as_posix(): path.read_bytes().decode().replace("\r", "~")
+                    for path, shown in changed.items() if path.read_bytes() != sources[shown]}
 
     def test_package_files_are_copied_and_changed(self):
         app = {"app.py": "from media_library import Media\n"}
@@ -437,7 +440,8 @@ class Packages(Case):
         media = out["media_library/schemas.codon"]
         for name, text in out.items():
             ast.parse(text.replace("~", "\n"), name)
-        self.assertIn("def __xito__(self, *, id: int, tags: List[str] = List[str](), limit: int = LIMIT): pass", media)
+        self.assertIn("def __xito__(self, *, id: int, tags: List[str] = List[str](), "
+                      "limit: int = _xito_MediaOut_limit): pass", media)
         self.assertIn("def __init__(self, *, id: int, media: List[MediaOut]):", media)
         self.assertIn("Media is not a model", media[media.index("class Bad"):media.index("class Holder")])
         self.assertIn("compile_error(", media[media.index("class Holder"):])
@@ -516,6 +520,7 @@ class Packages(Case):
                 ("a: Annotated[A, Depends()]", "nothing would set its field id"),
                 ("a: shop.Table = Depends()", "nothing would set its field id"),
                 ("a=Depends(shop.Table)", "nothing would set its field id"),
+                ("a: shop.Filled = Depends()", "nothing would set its field id"),
                 ("a: U = Depends()", "cannot tell what its base class not_installed.M is"),
                 ("a: not_installed.M = Depends()", "cannot tell what not_installed.M is"),
                 ("a: shop.Schema = Depends()", "the model Schema is not supported as a dependency"),
@@ -528,8 +533,7 @@ class Packages(Case):
                 "class B(Made): pass\n"
                 "class U(not_installed.M):\n    id: int\n    def __init__(self, id: int): self.id = id\n"
                 "def get() -> shop.Table: return shop.Table()\n")
-        for parameter in ("a: Made = Depends()", "a: B = Depends()", "a: shop.Filled = Depends()",
-                          "a: shop.Made = Depends(shop.Made)", "a: U = Depends()", "a: shop.Table = Depends(get)",
+        for parameter in ("a: Made = Depends()", "a: B = Depends()", "a: shop.Made = Depends(shop.Made)", "a: U = Depends()", "a: shop.Table = Depends(get)",
                           "a: int = Depends(shop.connect)", "a: int = Depends(not_installed.connect)", "a: Id = 1"):
             text = f"{head}def f({parameter}): pass\n"
             with self.subTest(parameter):
