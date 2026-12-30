@@ -28,6 +28,8 @@ app = XitoAPI()
 DBDep = Annotated[Database, Depends(get_db)]
 AuthorDep = Annotated[CurrentAuthor, Depends(get_current_author)]
 
+WRITE_ATTEMPTS = 5
+
 
 class Pagination:
     page: int
@@ -45,6 +47,25 @@ class Pagination:
 
 
 PaginationDep = Annotated[Pagination, Depends()]
+
+
+def _check_length(field: str, value: str, limit: int) -> None:
+    if len(value) > limit:
+        raise HTTPException(422, f"{field} must be {limit} characters or fewer")
+
+
+def _check_text(field: str, value: str) -> None:
+    # A TEXT column is limited in bytes, not in characters.
+    if len(value.encode()) > 65535:
+        raise HTTPException(422, f"{field} must be 65535 bytes or fewer")
+
+
+def _check_post(slug: str, title: str, body: str) -> None:
+    if not slug or not title or not body:
+        raise HTTPException(422, "slug, title, and body must not be empty")
+    _check_length("slug", slug, 160)
+    _check_length("title", title, 200)
+    _check_text("body", body)
 
 
 def _clean_tags(raw_tags: List[str]) -> List[str]:
@@ -72,17 +93,28 @@ def _escape_like(term: str) -> str:
     return term.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
 
-async def _sync_post_tags(tx, post_id: int, tags: List[str]) -> None:
-    await tx.execute("DELETE FROM post_tags WHERE post_id = ?", post_id)
-    for tag_name in tags:
-        await tx.execute("INSERT IGNORE INTO tags (name) VALUES (?)", tag_name)
-        tag_rows = await tx.fetch("SELECT id FROM tags WHERE name = ?", tag_name)
-        if tag_rows:
-            await tx.execute(
-                "INSERT IGNORE INTO post_tags (post_id, tag_id) VALUES (?, ?)",
-                post_id,
-                tag_rows[0].get_int("id"),
-            )
+async def _get_tag_ids(database: Database, tags: List[str]) -> List[int]:
+    """Creates missing tags outside the transaction of the post: requests that add
+    the same tags in a different order would otherwise wait for each other."""
+    if not tags:
+        return []
+    for name in tags:
+        await database.execute("INSERT IGNORE INTO tags (name) VALUES (?)", name)
+    rows = await database.fetch("SELECT id FROM tags WHERE name IN (?)", tags)
+    return [row.get_int("id") for row in rows]
+
+
+async def _set_post_tags(tx, post_id: int, tag_ids: List[int]) -> None:
+    """Deletes single rows only: deleting all rows of a post that has none locks the
+    gap in the index, where other requests insert the tags of their posts."""
+    rows = await tx.fetch("SELECT tag_id FROM post_tags WHERE post_id = ?", post_id)
+    current = [row.get_int("tag_id") for row in rows]
+    for tag_id in current:
+        if tag_id not in tag_ids:
+            await tx.execute("DELETE FROM post_tags WHERE post_id = ? AND tag_id = ?", post_id, tag_id)
+    for tag_id in tag_ids:
+        if tag_id not in current:
+            await tx.execute("INSERT INTO post_tags (post_id, tag_id) VALUES (?, ?)", post_id, tag_id)
 
 
 async def _load_tags_for_posts(database: Database, post_ids: List[int]) -> Dict[int, List[str]]:
@@ -104,6 +136,15 @@ async def _load_tags_for_posts(database: Database, post_ids: List[int]) -> Dict[
         if pid in result:
             result[pid].append(row.get_str("tag_name"))
     return result
+
+
+def _raise_unless_deadlock(err: MySQLError, attempt: int) -> None:
+    """MySQL undoes one of two transactions that wait for each other (1213), such as
+    two edits that swap slugs. That one can simply run again."""
+    if err.code == 1062:
+        raise HTTPException(409, "A post with that slug already exists")
+    if err.code != 1213 or attempt == WRITE_ATTEMPTS:
+        raise HTTPException(500, "Database error")
 
 
 async def _fetch_post_detail(database: Database, post_id: int) -> PostDetail:
@@ -178,6 +219,10 @@ async def create_author(payload: AuthorCreate) -> AuthorCreated:
     display_name = payload.display_name.strip()
     if not username or not display_name:
         raise HTTPException(422, "username and display_name must not be empty")
+    _check_length("username", username, 64)
+    _check_length("display_name", display_name, 120)
+    if payload.bio is not None:
+        _check_text("bio", payload.bio.__val__())
     try:
         author = await Author.query().create(
             username=username,
@@ -260,46 +305,53 @@ async def get_author(author_id: int, database: DBDep) -> AuthorOut:
     )
 
 
+async def _insert_post(
+    database: Database, author_id: int, slug: str, title: str, body: str, published: bool, tag_ids: List[int]
+) -> int:
+    async with database.transaction() as tx:
+        if published:
+            res = await tx.execute(
+                """
+                INSERT INTO posts (author_id, slug, title, body, published, published_at)
+                VALUES (?, ?, ?, ?, 1, NOW())
+                """,
+                author_id,
+                slug,
+                title,
+                body,
+            )
+        else:
+            res = await tx.execute(
+                """
+                INSERT INTO posts (author_id, slug, title, body, published, published_at)
+                VALUES (?, ?, ?, ?, 0, NULL)
+                """,
+                author_id,
+                slug,
+                title,
+                body,
+            )
+        post_id = res.last_insert_id
+        await _set_post_tags(tx, post_id, tag_ids)
+        await tx.commit()
+    return post_id
+
+
 @app.post("/posts", status_code=201)
 async def create_post(payload: PostCreate, author: AuthorDep, database: DBDep) -> PostDetail:
     slug = payload.slug.strip()
     title = payload.title.strip()
     body = payload.body.strip()
-    if not slug or not title or not body:
-        raise HTTPException(422, "slug, title, and body must not be empty")
+    _check_post(slug, title, body)
     tags = _clean_tags(payload.tags)
     post_id = 0
-    try:
-        async with database.transaction() as tx:
-            if payload.published:
-                res = await tx.execute(
-                    """
-                    INSERT INTO posts (author_id, slug, title, body, published, published_at)
-                    VALUES (?, ?, ?, ?, 1, NOW())
-                    """,
-                    author.id,
-                    slug,
-                    title,
-                    body,
-                )
-            else:
-                res = await tx.execute(
-                    """
-                    INSERT INTO posts (author_id, slug, title, body, published, published_at)
-                    VALUES (?, ?, ?, ?, 0, NULL)
-                    """,
-                    author.id,
-                    slug,
-                    title,
-                    body,
-                )
-            post_id = res.last_insert_id
-            await _sync_post_tags(tx, post_id, tags)
-            await tx.commit()
-    except MySQLError as err:
-        if err.code == 1062:
-            raise HTTPException(409, "A post with that slug already exists")
-        raise HTTPException(500, "Database error")
+    for attempt in range(1, WRITE_ATTEMPTS + 1):
+        try:
+            tag_ids = await _get_tag_ids(database, tags)
+            post_id = await _insert_post(database, author.id, slug, title, body, payload.published, tag_ids)
+            break
+        except MySQLError as err:
+            _raise_unless_deadlock(err, attempt)
     return await _fetch_post_detail(database, post_id)
 
 
@@ -420,6 +472,69 @@ async def read_post(post_id: int, database: DBDep) -> PostDetail:
     return await _fetch_post_detail(database, post_id)
 
 
+async def _edit_post(
+    database: Database, author_id: int, post_id: int, payload: PostUpdate, tag_ids: List[int]
+) -> None:
+    async with database.transaction() as tx:
+        existing_rows = await tx.fetch(
+            "SELECT id, author_id, slug, title, body, published FROM posts WHERE id = ? LIMIT 1 FOR UPDATE",
+            post_id,
+        )
+        if not existing_rows:
+            raise HTTPException(404, "Post not found")
+        existing = existing_rows[0]
+        if existing.get_int("author_id") != author_id:
+            raise HTTPException(403, "Only the post author can edit this post")
+
+        new_slug = payload.slug.__val__().strip() if payload.slug is not None else existing.get_str("slug")
+        new_title = payload.title.__val__().strip() if payload.title is not None else existing.get_str("title")
+        new_body = payload.body.__val__().strip() if payload.body is not None else existing.get_str("body")
+        _check_post(new_slug, new_title, new_body)
+
+        was_published = existing.get_bool("published")
+        new_published = payload.published.__val__() if payload.published is not None else was_published
+
+        if new_published and not was_published:
+            await tx.execute(
+                """
+                UPDATE posts
+                SET slug = ?, title = ?, body = ?, published = 1, published_at = NOW()
+                WHERE id = ?
+                """,
+                new_slug,
+                new_title,
+                new_body,
+                post_id,
+            )
+        elif not new_published and was_published:
+            await tx.execute(
+                """
+                UPDATE posts
+                SET slug = ?, title = ?, body = ?, published = 0, published_at = NULL
+                WHERE id = ?
+                """,
+                new_slug,
+                new_title,
+                new_body,
+                post_id,
+            )
+        else:
+            await tx.execute(
+                """
+                UPDATE posts
+                SET slug = ?, title = ?, body = ?
+                WHERE id = ?
+                """,
+                new_slug,
+                new_title,
+                new_body,
+                post_id,
+            )
+        if payload.tags is not None:
+            await _set_post_tags(tx, post_id, tag_ids)
+        await tx.commit()
+
+
 @app.patch("/posts/{post_id}")
 async def update_post(
     post_id: int,
@@ -427,73 +542,14 @@ async def update_post(
     author: AuthorDep,
     database: DBDep,
 ) -> PostDetail:
-    new_tags = _clean_tags(payload.tags.__val__()) if payload.tags is not None else []
-    replace_tags = payload.tags is not None
-
-    try:
-        async with database.transaction() as tx:
-            existing_rows = await tx.fetch(
-                "SELECT id, author_id, slug, title, body, published FROM posts WHERE id = ? LIMIT 1 FOR UPDATE",
-                post_id,
-            )
-            if not existing_rows:
-                raise HTTPException(404, "Post not found")
-            existing = existing_rows[0]
-            if existing.get_int("author_id") != author.id:
-                raise HTTPException(403, "Only the post author can edit this post")
-
-            new_slug = payload.slug.__val__().strip() if payload.slug is not None else existing.get_str("slug")
-            new_title = payload.title.__val__().strip() if payload.title is not None else existing.get_str("title")
-            new_body = payload.body.__val__().strip() if payload.body is not None else existing.get_str("body")
-            if not new_slug or not new_title or not new_body:
-                raise HTTPException(422, "slug, title, and body must not be empty")
-
-            was_published = existing.get_bool("published")
-            new_published = payload.published.__val__() if payload.published is not None else was_published
-
-            if new_published and not was_published:
-                await tx.execute(
-                    """
-                    UPDATE posts
-                    SET slug = ?, title = ?, body = ?, published = 1, published_at = NOW()
-                    WHERE id = ?
-                    """,
-                    new_slug,
-                    new_title,
-                    new_body,
-                    post_id,
-                )
-            elif not new_published and was_published:
-                await tx.execute(
-                    """
-                    UPDATE posts
-                    SET slug = ?, title = ?, body = ?, published = 0, published_at = NULL
-                    WHERE id = ?
-                    """,
-                    new_slug,
-                    new_title,
-                    new_body,
-                    post_id,
-                )
-            else:
-                await tx.execute(
-                    """
-                    UPDATE posts
-                    SET slug = ?, title = ?, body = ?
-                    WHERE id = ?
-                    """,
-                    new_slug,
-                    new_title,
-                    new_body,
-                    post_id,
-                )
-            if replace_tags:
-                await _sync_post_tags(tx, post_id, new_tags)
-            await tx.commit()
-    except MySQLError as err:
-        if err.code == 1062:
-            raise HTTPException(409, "A post with that slug already exists")
-        raise HTTPException(500, "Database error")
+    tags = _clean_tags(payload.tags.__val__()) if payload.tags is not None else []
+    for attempt in range(1, WRITE_ATTEMPTS + 1):
+        try:
+            tag_ids = await _get_tag_ids(database, tags)
+            await _edit_post(database, author.id, post_id, payload, tag_ids)
+            break
+        except MySQLError as err:
+            _raise_unless_deadlock(err, attempt)
     return await _fetch_post_detail(database, post_id)
 
 
@@ -516,6 +572,7 @@ async def create_comment(
     body = payload.body.strip()
     if not body:
         raise HTTPException(422, "Comment body must not be empty")
+    _check_text("body", body)
     try:
         comment = await Comment.query().create(post_id=post_id, author_id=author.id, body=body)
     except MySQLError as err:

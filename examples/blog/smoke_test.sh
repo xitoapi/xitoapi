@@ -6,7 +6,8 @@ RUN_ID="$(date +%s)-$$"
 
 TMP_BODY="$(mktemp)"
 TMP_HEADERS="$(mktemp)"
-trap 'rm -f "$TMP_BODY" "$TMP_HEADERS"' EXIT
+TMP_PARALLEL="$(mktemp)"
+trap 'rm -f "$TMP_BODY" "$TMP_HEADERS" "$TMP_PARALLEL"' EXIT
 
 STATUS=""
 request() {
@@ -49,6 +50,19 @@ assert_json() {
   echo "PASS [$label]"
 }
 
+# Sends 40 requests at once. "{}" in the path and body is a number from 1 to 40.
+parallel() {
+  local expected="$1" label="$2" method="$3" path="$4" body="$5"
+  seq 40 | xargs -P 40 -I '{}' curl -sS -o /dev/null -w '%{http_code}\n' -X "$method" "${BASE_URL}${path}" \
+    -H "Authorization: Bearer ${ALICE_TOKEN}" -H "Content-Type: application/json" -d "$body" >"$TMP_PARALLEL"
+  if [[ "$(grep -c "^${expected}$" "$TMP_PARALLEL")" != 40 ]]; then
+    echo "FAIL [$label]: expected HTTP $expected 40 times, got:" >&2
+    sort "$TMP_PARALLEL" | uniq -c >&2
+    exit 1
+  fi
+  echo "PASS [$label]: 40 x HTTP $expected"
+}
+
 json_field() {
   python3 -c "import json, sys; data = json.load(open(sys.argv[1])); print(data[sys.argv[2]])" "$TMP_BODY" "$1"
 }
@@ -84,6 +98,11 @@ request POST /authors -H "Content-Type: application/json" \
   -d '{"username":"   ","display_name":"Blank"}'
 assert_status 422 "POST /authors blank username"
 
+LONG="$(printf 'x%.0s' {1..161})"
+request POST /authors -H "Content-Type: application/json" \
+  -d "{\"username\":\"${LONG:0:65}\",\"display_name\":\"Long\"}"
+assert_status 422 "POST /authors username over 64 characters"
+
 request GET "/authors/${ALICE_ID}"
 assert_status 200 "GET /authors/{id} existing"
 assert_json "data['id'] == ${ALICE_ID} and 'api_token' not in data and data['post_count'] == 0" "GET /authors/{id} payload"
@@ -111,6 +130,10 @@ assert_status 422 "POST /posts with missing required fields"
 request POST /posts -H "Authorization: Bearer ${ALICE_TOKEN}" -H "Content-Type: application/json" \
   -d "{\"slug\":\"blank-${RUN_ID}\",\"title\":\"   \",\"body\":\"Body\"}"
 assert_status 422 "POST /posts with blank title"
+
+request POST /posts -H "Authorization: Bearer ${ALICE_TOKEN}" -H "Content-Type: application/json" \
+  -d "{\"slug\":\"${LONG}\",\"title\":\"Long\",\"body\":\"Body\"}"
+assert_status 422 "POST /posts slug over 160 characters"
 
 SLUG1="first-post-${RUN_ID}"
 SLUG2="second-post-${RUN_ID}"
@@ -248,5 +271,17 @@ assert_status 204 "DELETE /posts/{id} #2 cleanup"
 
 request DELETE "/posts/${ID3}" -H "Authorization: Bearer ${BOB_TOKEN}"
 assert_status 204 "DELETE /posts/{id} #3 cleanup"
+
+parallel 201 "POST /posts with a new tag each" POST /posts \
+  "{\"slug\":\"new-{}-${RUN_ID}\",\"title\":\"T\",\"body\":\"B\",\"tags\":[\"new-{}-${RUN_ID}\"]}"
+parallel 201 "POST /posts with shared tags" POST /posts \
+  "{\"slug\":\"shared-{}-${RUN_ID}\",\"title\":\"T\",\"body\":\"B\",\"tags\":[\"a-${RUN_ID}\",\"b-${RUN_ID}\"]}"
+parallel 201 "POST /posts without tags" POST /posts \
+  "{\"slug\":\"none-{}-${RUN_ID}\",\"title\":\"T\",\"body\":\"B\"}"
+
+request GET "/posts?author_id=${ALICE_ID}&q=T&per_page=1"
+assert_json "data['total'] == 120" "all parallel posts saved"
+request GET "/posts?tag=b-${RUN_ID}&per_page=1"
+assert_json "data['total'] == 40" "all shared tags saved"
 
 echo "All smoke tests passed!"
