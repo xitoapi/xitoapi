@@ -10,7 +10,9 @@ import warnings
 try:
     import uvicorn
     from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response
+    from fastapi.datastructures import DefaultPlaceholder
     from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse, RedirectResponse
+    from fastapi.routing import APIRoute
     from pydantic import BaseModel
     from pydantic_core import core_schema
 except ModuleNotFoundError as error:
@@ -36,9 +38,27 @@ class JSON:
         return core_schema.any_schema()
 
 
+class _EmptyResponse(Response):
+    media_type = None
+
+    def render(self, content) -> bytes:
+        return b""
+
+
+class _Route(APIRoute):
+    def __init__(self, *args, **kwargs):
+        status_code = kwargs.get("status_code")
+        response_class = kwargs.get("response_class")
+        if (status_code is not None and (status_code < 200 or status_code in (204, 205, 304))
+                and isinstance(response_class, DefaultPlaceholder)):
+            kwargs["response_class"] = _EmptyResponse
+        super().__init__(*args, **kwargs)
+
+
 class XitoAPI(FastAPI):
     def __init__(self):
         super().__init__(docs_url=None, redoc_url=None, openapi_url=None)
+        self.router.route_class = _Route
         caller = sys._getframe(1).f_globals
         # Only for a module in the app's own directory is it known where that directory is.
         if caller.get("__file__") and not caller.get("__package__"):

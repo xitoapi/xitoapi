@@ -6,6 +6,7 @@ import json
 import os
 import pathlib
 import re
+import signal
 import subprocess
 import sys
 import tempfile
@@ -126,13 +127,26 @@ class Compiled(Client):
         status, headers, _ = self.ask("PUT", "/tags")
         self.assertEqual((status, headers["allow"]), (405, "GET, HEAD"))
         self.assertEqual(self.ask("HEAD", "/tags")[0], 200)
-        self.assertEqual(self.ask("POST", "/gone")[::2], (204, b""))
+        status, headers, body = self.ask("POST", "/gone")
+        self.assertEqual((status, body), (204, b""))
+        self.assertNotIn("content-type", headers)
+        status, headers, body = self.ask("GET", "/unchanged")
+        self.assertEqual((status, body), (304, b""))
+        self.assertNotIn("content-type", headers)
+        status, headers, body = self.ask("GET", "/explicit-empty")
+        self.assertEqual((status, headers["content-type"], headers["x-custom"], body),
+                         (204, "text/plain", "yes", b""))
+        status, headers, body = self.ask("GET", "/explicit-unchanged")
+        self.assertEqual((status, headers["content-type"], headers["etag"], body),
+                         (304, "application/vnd.test", "123", b""))
 
     def test_put_patch_and_delete(self):
         user = {"name": "a", "password": "hunter2"}
         self.assertEqual(self.ask("PUT", "/things/1", user)[::2], (200, {"name": "a", "email": None}))
         self.assertEqual(self.ask("PATCH", "/things/2", ["x", "y"])[::2], (202, {"x": 2, "y": 2}))
-        self.assertEqual(self.ask("DELETE", "/things/3")[::2], (204, b""))
+        status, headers, body = self.ask("DELETE", "/things/3")
+        self.assertEqual((status, body), (204, b""))
+        self.assertNotIn("content-type", headers)
         self.assertEqual(self.ask("DELETE", "/things", [user])[::2], (200, [{"name": "a", "email": None}]))
         self.assertEqual(self.errors(self.ask("PUT", "/things/x", {})[::2]),
                          [("int_parsing", ["path", "n"]), ("missing", ["body", "name"]), ("missing", ["body", "password"])])
@@ -287,6 +301,41 @@ class Build(Client):
         done = subprocess.run([self.dir / "build/app"], capture_output=True, timeout=5)
         self.assertNotEqual(done.returncode, 0)
         self.assertIn("no database", done.stderr.decode())
+
+    def test_shutdown_hooks_run_in_order(self):
+        log = self.dir / "shutdown.log"
+        self.write("""
+            import asyncio
+            import sys
+            log_path = sys.argv[2]
+            @app.on_event("shutdown")
+            async def first():
+                await asyncio.sleep(0.02)
+                with open(log_path, "a") as f:
+                    f.write("async\\n")
+            @app.on_event("shutdown")
+            def second():
+                with open(log_path, "a") as f:
+                    f.write("sync\\n")
+            @app.get("/")
+            def ok() -> str:
+                return "ok"
+            app.run(port=int(sys.argv[1]))
+            """)
+        code, errors = self.xito("build", "app.py")
+        self.assertEqual(code, 0, errors)
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            with self.subTest(sig=sig.name):
+                if log.exists():
+                    log.unlink()
+                port = free_port()
+                proc = start([self.dir / "build/app", str(port), str(log)], port)
+                self.addCleanup(stop, proc)
+                self.port = port
+                self.assertEqual(self.get("/"), (200, "ok"))
+                proc.send_signal(sig)
+                self.assertEqual(proc.wait(timeout=5), 0)
+                self.assertEqual(log.read_text().splitlines(), ["async", "sync"])
 
     def test_plain_xito_apps_build_as_before(self):
         self.write({"app.py": "from xito import Xito\napp = Xito()\nprint(len(app.routes))\n"})
