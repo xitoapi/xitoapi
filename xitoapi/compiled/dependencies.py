@@ -2,6 +2,7 @@ from .reflection import static
 from internal.types.rtti import TypeInfo
 from json import JSON
 from xito.requests import Request
+from xito.responses import Response
 from .models import BaseModel, Errors, Loc, clone, parse, read, zero
 from .params import Depends, Maybe, Query, Required
 
@@ -15,6 +16,7 @@ class _Box:
 class Scope:
     """What the dependencies of one request share."""
     request: Request
+    response: Response
     path: List[str]  # names in the path of the route
     body: Optional[JSON]
     errors: Errors
@@ -22,6 +24,7 @@ class Scope:
 
     def __init__(self, request: Request, path: List[str], body: Optional[JSON]):
         self.request = request
+        self.response = Response(None, 0)
         self.path = path
         self.body = body
         self.errors = Errors()
@@ -110,6 +113,8 @@ def _read(T: type, fn, i: Literal[int], name: str, scope: Scope, found: _Found) 
     """The value of a parameter that comes from the request itself."""
     if isinstance(T, Request):
         return scope.request
+    elif isinstance(T, Response):
+        return scope.response
     elif _is_query(fn, i):
         given = static.function.get_default(fn, i)
         alias: str = given.alias.__val__() if given.alias is not None else name
