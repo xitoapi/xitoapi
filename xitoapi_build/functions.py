@@ -2,7 +2,7 @@
 and rejects what the first version of XitoAPI leaves out."""
 import ast
 
-from .models import check_type, empty, lineage, unquoted
+from .models import check_type, empty, is_orm_model, lineage, unquoted
 from .modules import FUNCTIONS, end, start
 
 EXPORTS = {"BaseModel", "Depends", "HTMLResponse", "HTTPException", "JSON", "JSONResponse",
@@ -162,6 +162,8 @@ class Rewriter:
         if isinstance(symbol.node, ast.ClassDef):
             if not symbol.module.is_codon and lineage(self.app, symbol.module, symbol.node):
                 raise module.error(call, f"the model {symbol.node.name} is not supported as a dependency")
+            if is_orm_model(self.app, symbol.module, symbol.node):
+                raise module.error(call, f"the ORM model {symbol.node.name} is not supported as a dependency")
         elif not isinstance(symbol.node, FUNCTIONS) or symbol.module.scope_of(
                 symbol.node.name, symbol.node) is not symbol.module.tree:
             raise module.error(call, f"{ast.unparse(call)}: only a top-level function or a class is supported")

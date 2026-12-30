@@ -242,6 +242,43 @@ class Models(Case):
                    "in a .py file", 2, "a.codon")
         self.fails({"app.py": "from library import Base\nclass A(Base): pass\n"}, "cannot tell", 2)
 
+    def test_orm_models_stay(self):
+        for name, text in {
+                "import": "from xitosql import Model\nclass A(Model):\n    id: int\n",
+                "alias": "from xitosql import Model as M\nclass A(M): id: int\n",
+                "variable": "from xitosql import Model\nBase = Model\nclass A(Base): id: int\n",
+                "module": "import xitosql\nclass A(xitosql.Model): id: int\n",
+                "module alias": "import xitosql as x\nclass A(x.Model): id: int\n",
+                "subclass": "from xitosql import Model\nclass A(Model): id: int\nclass B(A): pass\n"}.items():
+            with self.subTest(name):
+                self.assertEqual(self.body(text), text)
+
+    def test_orm_model_from_another_module(self):
+        out = self.rewrite({"app.py": "from tables import A\nclass B(A): pass\n",
+                            "tables.py": "from xitosql import Model\nclass A(Model): id: int\n"})
+        self.assertEqual(out["app.py"], "from tables import A\nclass B(A): pass\n")
+
+    def test_other_external_bases_are_rejected(self):
+        for text, line in (("from other import Model\nclass A(Model): pass", 2),
+                           ("import other\nclass A(other.Model): pass", 2),
+                           ("import other as xitosql\nclass A(xitosql.Model): pass", 2),
+                           ("from xitosql import Database\nclass A(Database): pass", 2),
+                           ("from xitosql import Model\nfrom other import Mixin\nclass A(Model, Mixin): pass", 3)):
+            with self.subTest(text):
+                self.fails(text, "cannot tell what the base class", line)
+
+    def test_orm_models_are_not_schemas(self):
+        orm = "from xitosql import Model\nclass A(Model): id: int\nclass B(A): pass\n"
+        for use, message in (
+                ('@app.get("/")\ndef f() -> B: pass', "B is not supported as a response type"),
+                ('@app.get("/", response_model=A)\ndef f(): pass', "A is not supported as a response type"),
+                ('@app.get("/")\ndef f() -> Optional[A]: pass', "Optional[A] is not supported as a response type"),
+                ('@app.get("/")\ndef f(a: A = Depends()): pass', "the ORM model A is not supported as a dependency"),
+                ('@app.get("/")\ndef f(a=Depends(B)): pass', "the ORM model B is not supported as a dependency"),
+                ("class C(Item, A): pass", "only one base class")):
+            with self.subTest(use):
+                self.fails(orm + use, message)
+
 
 class Functions(Case):
     def test_annotated(self):

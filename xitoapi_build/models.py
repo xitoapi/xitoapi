@@ -10,6 +10,8 @@ import symtable
 from .modules import FUNCTIONS, end, is_library, start
 
 BASE_MODEL = "xitoapi.BaseModel"
+# The only base from another package that is known not to be a BaseModel.
+ORM_MODEL = "xitosql.Model"
 
 
 def lineage(app, module, cls, below=()):
@@ -27,13 +29,21 @@ def lineage(app, module, cls, below=()):
             found = []
         elif symbol and isinstance(symbol.node, ast.ClassDef):
             found = lineage(app, symbol.module, symbol.node, (*below, (module, cls))) or found
-        elif symbol is None or not is_library(symbol):
+        elif symbol is None or not (is_library(symbol) or symbol.external == ORM_MODEL):
             raise module.error(cls, f"cannot tell what the base class {ast.unparse(base)} of {cls.name} is")
     if found is None:
         return None
     if len(cls.bases) > 1:
         raise module.error(cls, f"model {cls.name} can have only one base class")
     return [*found, (module, cls)]
+
+
+def is_orm_model(app, module, cls):
+    """Whether `cls` is a table of xitosql's ORM. Codon compiles these as they are."""
+    symbols = [app.resolve(module, base, cls) for base in cls.bases]
+    return any(symbol.external == ORM_MODEL or
+               isinstance(symbol.node, ast.ClassDef) and is_orm_model(app, symbol.module, symbol.node)
+               for symbol in symbols if symbol)
 
 
 class _Model:
