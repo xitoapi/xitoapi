@@ -190,6 +190,8 @@ class Compiled(Client):
 
 
 class Build(Client):
+    path = str(ROOT)  # where Python finds packages
+
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
@@ -204,7 +206,7 @@ class Build(Client):
 
     def xito(self, *args):
         done = subprocess.run([sys.executable, "-m", "xito_cli", *args], cwd=self.dir, capture_output=True,
-                              env={**os.environ, "PYTHONPATH": str(ROOT)})
+                              env={**os.environ, "PYTHONPATH": self.path})
         return done.returncode, re.sub(r"\x1b\[[0-9;]*m", "", done.stderr.decode())
 
     def fails(self, files, *messages):
@@ -272,6 +274,53 @@ class Build(Client):
         for name, text in files.items():
             self.assertEqual((self.dir / name).read_text("utf-8"), text)
         self.assertEqual(sorted(p.name for p in self.dir.iterdir()), ["app.py", "build", "shop"])
+
+    def test_models_of_an_installed_package(self):
+        packages = self.dir / "packages"
+        self.write({
+            "packages/media_library-1.dist-info/METADATA": "Metadata-Version: 2.1\nName: media-library\nVersion: 1\n",
+            "packages/media_library-1.dist-info/entry_points.txt": "[xito.packages]\nmedia = media_library\n",
+            "packages/media_library/__init__.py": "from .models import Media, find\nfrom .schemas import Album, MediaOut\n",
+            "packages/media_library/models.py": "class Media:\n    id: int\n    path: str\n"
+                                                "def find(id: int): return Media(id, 'secret')\n",
+            "packages/media_library/schemas.py": textwrap.dedent("""\
+                from typing import List
+                from xitoapi import BaseModel
+                from .models import Media
+                class MediaOut(BaseModel):
+                    id: int
+                    tags: List[str] = ["new"]
+                    def double(self) -> int: return self.id * 2
+                class Album(BaseModel):
+                    media: List[MediaOut]
+                class Bad(BaseModel):
+                    media: Media
+                """)})
+        self.path = os.pathsep.join([str(ROOT), str(packages)])
+        self.serve("""
+            import sys
+            from media_library import Album, MediaOut, find
+            class VideoOut(MediaOut):
+                seconds: int = 0
+            @app.get("/media/{id}")
+            def show(id: int) -> MediaOut: return MediaOut(id=find(id).id)
+            @app.post("/albums")
+            def albums(album: Album) -> List[MediaOut]: return album.media
+            @app.post("/videos")
+            def videos(video: VideoOut) -> Dict[str, int]: return {"double": video.double()}
+            @app.post("/hide", response_model=MediaOut)
+            def hide(video: VideoOut): return video
+            if __name__ == "__main__":
+                app.run(port=int(sys.argv[1]))
+            """)
+        self.assertEqual(self.get("/media/3"), (200, {"id": 3, "tags": ["new"]}))
+        self.assertEqual(self.post("/albums", {"media": [{"id": 1}, {"id": "2", "tags": []}]}),
+                         (200, [{"id": 1, "tags": ["new"]}, {"id": 2, "tags": []}]))
+        self.assertEqual(self.errors(self.post("/albums", {"media": [{}]})), [("missing", ["body", "media", 0, "id"])])
+        self.assertEqual(self.post("/videos", {"id": 4}), (200, {"double": 8}))
+        self.assertEqual(self.post("/hide", {"id": 4, "seconds": 9}), (200, {"id": 4, "tags": ["new"]}))
+        self.fails("from media_library.schemas import Bad\nfrom media_library import find\n"
+                   "print(Bad(media=find(1)))\n", "schemas.py:11", "Media is not a model")
 
     def test_lowercase_types_and_json(self):
         self.serve("""
