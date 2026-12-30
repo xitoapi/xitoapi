@@ -126,13 +126,26 @@ class Compiled(Client):
         status, headers, _ = self.ask("PUT", "/tags")
         self.assertEqual((status, headers["allow"]), (405, "GET, HEAD"))
         self.assertEqual(self.ask("HEAD", "/tags")[0], 200)
-        self.assertEqual(self.ask("POST", "/gone")[::2], (204, b""))
+        status, headers, body = self.ask("POST", "/gone")
+        self.assertEqual((status, body), (204, b""))
+        self.assertNotIn("content-type", headers)
+        status, headers, body = self.ask("GET", "/unchanged")
+        self.assertEqual((status, body), (304, b""))
+        self.assertNotIn("content-type", headers)
+        status, headers, body = self.ask("GET", "/explicit-empty")
+        self.assertEqual((status, headers["content-type"], headers["x-custom"], body),
+                         (204, "text/plain", "yes", b""))
+        status, headers, body = self.ask("GET", "/explicit-unchanged")
+        self.assertEqual((status, headers["content-type"], headers["etag"], body),
+                         (304, "application/vnd.test", "123", b""))
 
     def test_put_patch_and_delete(self):
         user = {"name": "a", "password": "hunter2"}
         self.assertEqual(self.ask("PUT", "/things/1", user)[::2], (200, {"name": "a", "email": None}))
         self.assertEqual(self.ask("PATCH", "/things/2", ["x", "y"])[::2], (202, {"x": 2, "y": 2}))
-        self.assertEqual(self.ask("DELETE", "/things/3")[::2], (204, b""))
+        status, headers, body = self.ask("DELETE", "/things/3")
+        self.assertEqual((status, body), (204, b""))
+        self.assertNotIn("content-type", headers)
         self.assertEqual(self.ask("DELETE", "/things", [user])[::2], (200, [{"name": "a", "email": None}]))
         self.assertEqual(self.errors(self.ask("PUT", "/things/x", {})[::2]),
                          [("int_parsing", ["path", "n"]), ("missing", ["body", "name"]), ("missing", ["body", "password"])])
