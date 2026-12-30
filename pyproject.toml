@@ -1,6 +1,6 @@
 [project]
 name = "xitoapi"
-version = "0.1.0"
+version = "0.1.1"
 description = "FastAPI's API, compiled to a native binary with Codon."
 readme = "README.md"
 license = "MIT"
@@ -16,7 +16,7 @@ classifiers = [
     "Programming Language :: Python :: 3",
     "Topic :: Internet :: WWW/HTTP :: HTTP Servers",
 ]
-dependencies = ["xito>=0.2.0"]
+dependencies = ["xito>=0.3.0"]
 
 [project.optional-dependencies]
 dev = ["fastapi==0.170.2", "pydantic==2.14.4", "uvicorn==0.58.0"]
