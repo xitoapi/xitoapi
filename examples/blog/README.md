@@ -22,7 +22,7 @@ It goes beyond basic single-table CRUD to exercise how XitoAPI and `xitosql` beh
 ## Prerequisites
 
 - MySQL 8.4 (or 8.0+) and `libmysqlclient` installed (`brew install mysql-client` on macOS, `apt install libmysqlclient21` on Ubuntu)
-- `xitoapi` newer than 0.1.0 and `xitosql` newer than 0.2.0 installed in your environment (the ORM models in `tables.py` need both)
+- `xitoapi` newer than 0.1.1 and `xitosql` newer than 0.2.0 installed in your environment (the ORM models in `tables.py` need both)
 
 Start a local MySQL 8.4 container for development:
 
