@@ -154,9 +154,9 @@ async def arguments(fn, scope: Scope):
 async def result(fn, args):
     return await _awaited(fn(*args))
 
-async def _initial(init, i: Literal[int], name: str, scope: Scope, found: _Found, created):
+async def _initial(init, i: Literal[int], name: str, scope: Scope, found: _Found):
     if i == 0:
-        return created
+        return 0  # self, which is not used
     else:
         return await _value(init, i, name, scope, found)
 
@@ -165,23 +165,44 @@ def _generated(init) -> Literal[bool]:
     n: Literal[int] = static.len(static.function.args(init))
     return static.function.arg_kind(init, n - 1) == "var_keyword"
 
+def _creator(cls: TypeWrap[C], C: type):
+    """The class whose __init__ creates a C: C itself, or the one it inherits it from."""
+    if isinstance(C, ByRef):
+        # An __init__ that the class defines comes before the generated one.
+        generated = tuple(None if _generated(init) else 0 for init in static.function.overloads(C, "__init__"))
+        if not isinstance(generated[0], NoneType):
+            return cls
+        elif hasattr(C, "__xito_base__"):  # from `xito build`
+            return _creator(C.__xito_base__())
+        else:
+            return None
+    else:
+        return None
+
 async def _created(cls: TypeWrap[C], scope: Scope, run: bool, C: type):
     """An object of a class that is a dependency. Without `run`, __init__ is not called."""
-    n: Literal[int] = static.len(static.function.overloads(C, "__init__"))
-    if n == 1:
-        return C()
-    else:
-        before = len(scope.errors)
-        created = C.__new__()
-        for init in static.function.overloads(C, "__init__"):
-            if not _generated(init):
-                found = _Found()
-                args = tuple(await _initial(init, i, name, scope, found, created)
-                             for i, name in static.enumerate(static.function.args(init)))
-                _report(found, scope)
-                if run and len(scope.errors) == before:
-                    init(*args)
-        return created
+    created = C.__new__()
+    if isinstance(C, ByRef):
+        # Codon can miss that an __init__ leaves a field unset, so none may hold old memory.
+        for name, field in static.vars(created):
+            setattr(created, name, zero(type(field)))
+        creator = _creator(cls)
+        if isinstance(creator, NoneType):
+            created.__init__()  # sets the defaults, and does not compile if a field has none
+        else:
+            await _initialize(created, creator, scope, run)
+    return created
+
+async def _initialize(created, creator: TypeWrap[C], scope: Scope, run: bool, C: type):
+    before = len(scope.errors)
+    for init in static.function.overloads(C, "__init__"):
+        if not _generated(init):
+            found = _Found()
+            args = tuple(await _initial(init, i, name, scope, found)
+                         for i, name in static.enumerate(static.function.args(init)))
+            _report(found, scope)
+            if run and len(scope.errors) == before:
+                created.__init__(*args[1:])
 
 async def _boxed(fn, args):
     return _Box(await _awaited(fn(*args)))
@@ -233,6 +254,13 @@ async def _parameters(dependency, scope: Scope):
         await arguments(dependency, scope)
 
 def _class_reads_body(cls: TypeWrap[C], C: type) -> bool:
+    creator = _creator(cls)
+    if not isinstance(creator, NoneType):
+        return _init_reads_body(creator)
+    else:
+        return False
+
+def _init_reads_body(cls: TypeWrap[C], C: type) -> bool:
     for init in static.function.overloads(C, "__init__"):
         if not _generated(init):
             if reads_body(init, 1):

@@ -120,34 +120,83 @@ def _unsupported(app, symbol):
     return known[key]
 
 
-def not_created(app, symbol):
-    """Why Depends cannot create an object of this class, if a class from an installed package
-    is the reason. Without an __init__, a field would hold what was in memory, even with a default."""
-    field, unclear, installed = None, None, False
-    waiting, seen = [symbol], set()
-    while waiting:
-        symbol = waiting.pop(0)
-        if symbol.external or symbol in seen:
+def own_init(cls):
+    return next((node for node in cls.body if isinstance(node, FUNCTIONS) and node.name == "__init__"), None)
+
+
+def _fields(cls):
+    """The fields that a class declares: whether each has a default."""
+    return {node.target.id: node.value is not None for node in cls.body
+            if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name)
+            and ast.unparse(_name(node.annotation)).split(".")[-1] not in ("type", "ClassVar", "Literal")}
+
+
+def _decorated(cls, name):
+    return any(ast.unparse(node.func if isinstance(node, ast.Call) else node).split(".")[-1] == name
+               for node in cls.decorator_list)
+
+
+def _parents(app, symbol, below=()):
+    """The base classes that have fields or an __init__, also through their own bases."""
+    parents = []
+    for base in symbol.node.bases:
+        parent = app.definition(app.resolve(symbol.module, _name(base), symbol.node))
+        if parent is None or not parent.external and not isinstance(parent.node, ast.ClassDef):
+            raise ValueError(f"cannot tell what its base class {ast.unparse(base)} is, so it needs an __init__")
+        if parent.external or parent in below:
             continue
-        seen.add(symbol)
-        installed = installed or symbol.module.installed
-        for node in symbol.node.body:
-            if isinstance(node, FUNCTIONS) and node.name == "__init__":
-                return None
-            if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) \
-                    and ast.unparse(_name(node.annotation)).split(".")[-1] not in ("type", "ClassVar", "Literal"):
-                field = field or node.target.id
-        for base in symbol.node.bases:
-            parent = app.definition(app.resolve(symbol.module, _name(base), symbol.node))
-            if parent and (parent.external or isinstance(parent.node, ast.ClassDef)):
-                waiting.append(parent)
-            else:
-                unclear = unclear or ast.unparse(base)
-    if unclear:
-        return f"cannot tell what its base class {unclear} is, so it needs an __init__"
-    if installed and field:
-        return f"it has no __init__, so nothing would set its field {field}"
-    return None
+        if own_init(parent.node) or _fields(parent.node) or _parents(app, parent, (*below, symbol)):
+            parents.append((base, parent))
+    return parents
+
+
+def creation(app, symbol):
+    """How Depends can create an object of this class without leaving a field unset.
+
+    Returns the class whose __init__ runs, or None if there is none, and a (class, base) pair
+    for each class that inherits that __init__. Raises ValueError with the reason if it cannot.
+    """
+    first, heirs, fields = symbol.node, [], {}
+    if symbol.external or own_init(first) or _decorated(first, "tuple"):
+        return symbol, []
+    add = f"Add an __init__ to {first.name}"
+    while not own_init(symbol.node):
+        fields = _fields(symbol.node) | fields
+        if _decorated(symbol.node, "dataclass") and fields:
+            raise ValueError(f"{symbol.node.name} is a dataclass, so a request would not set its field "
+                             f"{next(iter(fields))}. {add} that sets every field")
+        parents = _parents(app, symbol)
+        if len(parents) > 1:
+            raise ValueError(f"it inherits fields or an __init__ from more than one class. {add}")
+        if not parents:
+            unset = next((name for name, default in fields.items() if not default), None)
+            if unset:
+                raise ValueError(f"it has no __init__, so nothing would set its field {unset}. "
+                                 f"{add} that sets every field")
+            return None, []
+        base, parent = parents[0]
+        heirs.append((symbol, base))
+        symbol = parent
+    name, init = symbol.node.name, own_init(symbol.node)
+    if fields:
+        raise ValueError(f"the __init__ that it inherits from {name} would not set its field "
+                         f"{next(iter(fields))}. {add} that calls super().__init__(...) and sets it")
+    if [ast.unparse(init.args)] == [ast.unparse(argument) for argument in init.args.args]:  # only self
+        return symbol, []
+    for heir, base in heirs:
+        if heir.module.installed or heir.module.is_codon or ast.unparse(base) == heir.node.name \
+                or not isinstance(heir.module.parents[heir.node], ast.Module):
+            raise ValueError(f"a request would not set the parameters of the __init__ that {heir.node.name} "
+                             f"inherits from {name}. {add} that calls super().__init__(...)")
+    return symbol, heirs
+
+
+def mark_base(module, cls, base):
+    """Tells the compiled code whose __init__ this class inherits, which Codon does not show."""
+    one_line, inner = _body_indent(module, cls)
+    if one_line:
+        module.insert(start(cls.body[0]), f"\r{inner}")
+    module.insert(end(cls.body[-1]), f"\r{inner}def __xito_base__(): return {ast.unparse(base)}")
 
 
 class _Model:

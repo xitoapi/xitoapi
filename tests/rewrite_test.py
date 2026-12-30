@@ -520,7 +520,6 @@ class Packages(Case):
                 ("a: Annotated[A, Depends()]", "nothing would set its field id"),
                 ("a: shop.Table = Depends()", "nothing would set its field id"),
                 ("a=Depends(shop.Table)", "nothing would set its field id"),
-                ("a: shop.Filled = Depends()", "nothing would set its field id"),
                 ("a: U = Depends()", "cannot tell what its base class not_installed.M is"),
                 ("a: not_installed.M = Depends()", "cannot tell what not_installed.M is"),
                 ("a: shop.Schema = Depends()", "the model Schema is not supported as a dependency"),
@@ -530,15 +529,71 @@ class Packages(Case):
 
     def test_dependencies_that_work(self):
         head = ("import shop\nimport not_installed\nfrom shop import Id, Made\n"
-                "class B(Made): pass\n"
                 "class U(not_installed.M):\n    id: int\n    def __init__(self, id: int): self.id = id\n"
                 "def get() -> shop.Table: return shop.Table()\n")
-        for parameter in ("a: Made = Depends()", "a: B = Depends()", "a: shop.Made = Depends(shop.Made)", "a: U = Depends()", "a: shop.Table = Depends(get)",
+        for parameter in ("a: Made = Depends()", "a: shop.Made = Depends(shop.Made)", "a: shop.Filled = Depends()", "a: U = Depends()", "a: shop.Table = Depends(get)",
                           "a: int = Depends(shop.connect)", "a: int = Depends(not_installed.connect)", "a: Id = 1"):
             text = f"{head}def f({parameter}): pass\n"
             with self.subTest(parameter):
                 self.assertEqual(self.body(f'{text}app.get("/")(f)\n'), f'{text}app.get("/")(f)\n')
                 self.body(f'{head}@app.get("/")\ndef f({parameter}): pass\n')
+
+    def test_classes_that_would_have_unset_fields(self):
+        head = ("import shop\nclass Plain:\n    page: int\n    size: int = 10\n"
+                "@dataclass\nclass Data:\n    size: int = 10\nclass Field(Plain): pass\n"
+                "class Init:\n    page: int\n    def __init__(self, page: int = 1): self.page = page\n"
+                "class More(Init):\n    extra: int\nclass Last(More): pass\nclass Default(Init):\n    extra: int = 1\n"
+                "class FromPlain(Plain):\n    page: int = 1\n    other: int\n"
+                "class Other:\n    x: int = 1\nclass Several(Other, Init): pass\n"
+                "class Of(shop.Table): pass\n")
+        for name, message in (
+                ("Plain", "it has no __init__, so nothing would set its field page. "
+                          "Add an __init__ to Plain that sets every field"),
+                ("Field", "nothing would set its field page. Add an __init__ to Field"),
+                ("FromPlain", "nothing would set its field other"),
+                ("Data", "Data is a dataclass, so a request would not set its field size"),
+                ("More", "the __init__ that it inherits from Init would not set its field extra. "
+                         "Add an __init__ to More that calls super().__init__(...) and sets it"),
+                ("Last", "the __init__ that it inherits from Init would not set its field extra"),
+                ("Default", "the __init__ that it inherits from Init would not set its field extra"),
+                ("Several", "it inherits fields or an __init__ from more than one class"),
+                ("Of", "Add an __init__ to Of")):
+            for use in (f'@app.get("/")\ndef f(a: {name} = Depends()): pass',
+                        f'@app.get("/")\ndef f(a=Depends({name})): pass',
+                        f'@app.get("/")\ndef f(a: Annotated[{name}, Depends()]): pass',
+                        f'def d(a: {name} = Depends()) -> int: return 1\n@app.get("/")\ndef f(x: int = Depends(d)): pass',
+                        f'class D:\n    x: int\n    def __init__(self, a: {name} = Depends()): self.x = 1\n'
+                        '@app.get("/")\ndef f(d: D = Depends()): pass'):
+                with self.subTest(use):
+                    self.fails(head + use, message)
+
+    def test_inherited_init(self):
+        head = "import shop\nclass Init:\n    def __init__(self, page: int): self.page = page\n"
+        tail = '\n@app.get("/")\ndef f(a: A = Depends()): pass\n'
+        for text, marked in (
+                ("class A(Init): pass", "class A(Init): ~    pass~    def __xito_base__(): return Init"),
+                ("class A(Init):\n  def go(self): return self.page",
+                 "class A(Init):\n  def go(self): return self.page~  def __xito_base__(): return Init"),
+                ("class A(shop.Made): pass", "return shop.Made")):
+            with self.subTest(text):
+                body = self.body(head + text + tail)
+                self.assertIn(marked, body)
+                if "shop." not in text:
+                    self.assertIn("page: int~", body)
+        body = self.body(head + "class M(Init): pass\nclass A(M): pass" + tail)
+        self.assertIn("return Init", body)
+        self.assertIn("return M", body)
+
+    def test_classes_with_nothing_unset(self):
+        for text in ("class A: pass", "class A:\n    x: int = 1", "class M:\n    x: int = 1\nclass A(M):\n    y: int = 1",
+                     "class M:\n    x: int\n    def __init__(self): self.x = 1\nclass A(M): pass",
+                     "class A:\n    LIMIT = 5\n    def go(self): return 1",
+                     "class A:\n    limit: ClassVar[int] = 5",
+                     "class M: pass\nclass A(M): pass", "@tuple\nclass A:\n    x: int = 1",
+                     "class M:\n    m: int\n    def __init__(self): self.m = 1\n"
+                     "class A(M):\n    a: int\n    def __init__(self):\n        super().__init__()\n        self.a = 1"):
+            with self.subTest(text):
+                self.body(text + '\n@app.get("/")\ndef f(a: A = Depends()): pass\n')
 
     def test_fields_of_an_installed_base_are_declared(self):
         text = ("import shop\nclass A(shop.Table):\n    def __init__(self, id: int): self.id = id\n"

@@ -255,11 +255,66 @@ class Build(Client):
             "from datetime import datetime\nclass A(BaseModel):\n    at: datetime\n"
             '@app.post("/")\ndef f(a: A): pass': "a model field or body must be a str, int, float, bool",
             route + "def f(n: Dict[str, int] = Query()): pass": "a path or query parameter must be",
+            "class A:\n    n: int\nB = A\n" + route + "def f(a: B = Depends()): pass": "nothing would set its field n",
+            "class A:\n    n: int\n    def __init__(self, n: int = 1):\n        if n > 1: self.n = n\n"
+            + route + "def f(a: A = Depends()): pass": "field 'A.n' may be uninitialized",
             "def f(): pass\napp.get('/')(f)": "this route did not go through 'xito build'",
             '@app.post("/")\ndef f(b: dict): pass': "app.py:5: error: b: dict needs the types inside it",
         }.items():
             with self.subTest(text):
                 self.fails(text, message)
+
+    def test_dependency_classes_have_no_unset_fields(self):
+        # Codon does not notice a field that __init__ reads before it sets it.
+        self.serve("""\
+            import sys
+            from typing import ClassVar
+            class Page:
+                size: int
+                def __init__(self, size: int = 10): self.size = size
+            class Sorted(Page):
+                by: str
+                def __init__(self, size: int = 5, by: str = "name"):
+                    super().__init__(size)
+                    self.by = by
+            class Same(Sorted): pass
+            class Again(Same): pass
+            class Defaults:
+                n: int = 7
+                names: List[str] = ["a"]
+            class More(Defaults):
+                text: str = "more"
+            @app.get("/inherited")
+            def h(a: Same = Depends(), b: Again = Depends(), c: Defaults = Depends(), d: More = Depends()) -> List[str]:
+                return [f"{a.size} {a.by}", f"{b.size} {b.by}", f"{c.n} {c.names[0]}", f"{d.n} {d.names[0]} {d.text}"]
+            class Early:
+                n: int
+                text: str
+                def __init__(self):
+                    self.n = self.n
+                    self.text = self.text
+            class Plain:
+                LIMIT = 5
+                other: ClassVar[int] = 4
+                def total(self) -> int: return self.LIMIT + Plain.other
+            @tuple
+            class Fixed:
+                n: int = 3
+            @app.get("/")
+            def f(page: Page = Depends(), sort: Sorted = Depends(Sorted), plain: Plain = Depends(),
+                  fixed: Fixed = Depends()) -> List[int]:
+                return [page.size, sort.size, len(sort.by), plain.total(), fixed.n]
+            @app.get("/early")
+            def g(early: Early = Depends()) -> Dict[str, str]: return {str(early.n): early.text}
+            app.run(port=int(sys.argv[1]))
+            """)
+        self.assertEqual(self.get("/"), (200, [10, 5, 4, 9, 3]))
+        self.assertEqual(self.get("/?size=2&by=x"), (200, [2, 2, 1, 9, 3]))
+        self.assertEqual(self.get("/inherited?n=1"), (200, ["5 name", "5 name", "7 a", "7 a more"]))
+        self.assertEqual(self.get("/inherited?size=2&by=x")[1][:2], ["2 x", "2 x"])
+        self.assertEqual(self.get("/inherited?size=x")[0], 422)
+        for _ in range(20):
+            self.assertEqual(self.get("/early"), (200, {"0": ""}))
 
     def test_app_of_several_files(self):
         files = {
