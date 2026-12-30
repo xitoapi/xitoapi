@@ -160,6 +160,12 @@ def classes(a: Annotated[deps.Page, Depends(deps.Page)], b: Annotated[deps.Sort,
     return f"{a.size} {b.by}"
 
 
+@app.get("/inherited")
+def inherited(a: deps.SmallPage = Depends(), b: deps.SmallerPage = Depends(), c: deps.Limits = Depends(),
+              d: str = Depends(deps.limits)) -> str:
+    return f"{a.size} {a.page} {b.total()} {c.low} {c.high} {d}"
+
+
 @app.get("/text")
 def text():
     return PlainTextResponse("é", headers={"x-a": "b"})

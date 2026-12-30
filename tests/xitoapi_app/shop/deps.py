@@ -32,6 +32,28 @@ class Sort:
         self.by = by
 
 
+class SmallPage(Page):
+    """A page that is small."""
+
+
+class SmallerPage(SmallPage):
+    def total(self) -> int:
+        return self.size * self.page
+
+
+class Limits:
+    low: int = 1
+    high: int = 5
+
+
+class MoreLimits(Limits):
+    name: str = "more"
+
+
+def limits(limits: MoreLimits = Depends()) -> str:
+    return f"{limits.low} {limits.high} {limits.name}"
+
+
 def first() -> str:
     return "first"
 

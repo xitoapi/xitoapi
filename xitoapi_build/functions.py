@@ -2,7 +2,7 @@
 and rejects what the first version of XitoAPI leaves out."""
 import ast
 
-from .models import check_type, empty, is_model, not_created, not_json, unquoted
+from .models import check_type, creation, empty, is_model, mark_base, not_json, own_init, unquoted
 from .modules import FUNCTIONS, end, start
 
 EXPORTS = {"BaseModel", "Depends", "HTMLResponse", "HTTPException", "JSON", "JSONResponse",
@@ -25,6 +25,7 @@ class Rewriter:
         self.helpers = {}  # by module: the names it needs from xitoapi.params
         self.handlers = {}  # (module, function): the route's path, or None
         self.dependencies = {}  # (module, function or class): a Depends call that names it
+        self.heirs = {}  # (module, class): the base class whose __init__ it inherits as a dependency
         self.wrapped = set()
         self.called = set()  # by the compiled XitoAPI, with all arguments by position
         self.used = set()  # each use of Annotated that was understood
@@ -166,9 +167,14 @@ class Rewriter:
         if isinstance(symbol.node, ast.ClassDef):
             if is_model(self.app, symbol) and not (self._is_own(symbol) and symbol.module.is_codon):
                 raise module.error(call, f"the model {symbol.node.name} is not supported as a dependency")
-            reason = not_created(self.app, symbol)
-            if reason:
-                raise module.error(call, f"{symbol.node.name} is not supported as a dependency: {reason}")
+            try:
+                creator, heirs = creation(self.app, symbol)
+            except ValueError as reason:
+                raise module.error(call, f"{symbol.node.name} is not supported as a dependency: {reason}") from None
+            for heir, base in heirs:
+                self.heirs[heir.module, heir.node] = base
+            if creator and creator.node and self._is_own(creator):
+                self.dependencies.setdefault((creator.module, creator.node), call)
             if not self._is_own(symbol):
                 return
         elif not isinstance(symbol.node, FUNCTIONS) or symbol.module.scope_of(
@@ -296,6 +302,8 @@ class Rewriter:
             for cls in module.nodes(ast.ClassDef):
                 if (module, cls) in self.dependencies:
                     self._declare_fields(module, cls)
+                if (module, cls) in self.heirs:
+                    mark_base(module, cls, self.heirs[module, cls])
             for node in module.nodes(ast.AnnAssign):
                 self._variable(module, node)
             for call in module.nodes(ast.Call):
@@ -376,7 +384,7 @@ class Rewriter:
     def _declare_fields(self, module, cls):
         """Codon makes a class generic, with no type of its own, by a field that only __init__ has."""
         declared = self._declared(module, cls)
-        init = next((node for node in cls.body if isinstance(node, FUNCTIONS) and node.name == "__init__"), None)
+        init = own_init(cls)
         if init is None:
             return
         types = {argument.arg: argument.annotation for argument, _ in self._parameters(module, init)[1:]}

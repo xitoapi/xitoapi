@@ -24,7 +24,8 @@ PATHS = """/started /query /query?s= /query?s=x&i=&tag= /query?s=x&s=y&i=1&i=2 /
 /query?s=x&last=null /query?s=x&tags=3 /query?i=x&f=x&b=x&o=x&last=x&tag=x /required /required?tag=1.5&the-n=2
 /required?tag=x&tag=&n=3 /me /me?token=bob /me?token= /me?token=bob&size=99 /me?token=b&size=x /me?size=x
 /counts /counts /same-signature /errors/x /errors/x?m=y /errors/1?q=1&m=y /maybe /maybe?name=q /maybe?name=
-/classes /classes?size=3&by=z /classes?size=x /text /html /away /nothing /plain-dict /numbers /mismatch
+/classes /classes?size=3&by=z /classes?size=x
+/inherited /inherited?size=3&page=4 /inherited?size=x&page= /inherited?low=9&high=x&name=z /text /html /away /nothing /plain-dict /numbers /mismatch
 /converted /crash /teapot /empty-error /unchanged /explicit-empty /explicit-unchanged /nope /tags /tags /tags/ /secret /slash /slash/ /files/a/b.txt /files/
 /two /users /docs /redoc /openapi.json /values/1/2/yes/a%20b /values/x/y/z/w
 /with-headers /response-direct /response-error""".split()
