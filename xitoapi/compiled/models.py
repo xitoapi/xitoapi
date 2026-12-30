@@ -43,6 +43,12 @@ class Errors:
         return out
 
 class BaseModel:
+    def __init__(self, *args, **kwargs):
+        # Only the __init__ that Codon writes for a subclass calls this one. `xito build` writes another.
+        compile_error("this model did not go through 'xito build', which could not follow its base class")
+
+    def __xito_model__(self): pass
+
     def model_dump(self: S, S: type) -> JSON:
         return write(self)
 

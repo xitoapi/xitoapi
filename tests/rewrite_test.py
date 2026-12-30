@@ -2,6 +2,7 @@
 import ast
 import importlib.util
 import pathlib
+import re
 import sys
 import tempfile
 import textwrap
@@ -81,12 +82,36 @@ MEDIA = {
         def bad(): return Bad(media=Media())
         """,
 }
+# Packages that pass BaseModel on.
+BASES = {"bases": {
+    "__init__.py": """\
+        import xitoapi
+        import xitoapi as x
+        from xitoapi import BaseModel, BaseModel as Renamed
+        from .inner import Direct, Assigned
+        from .stars import *
+        from . import inner
+        Base = BaseModel
+        Again = Base
+        Dotted = xitoapi.BaseModel
+        """,
+    "inner.py": "from xitoapi.models import BaseModel as Direct\nAssigned = Direct\n",
+    "stars.py": "from xitoapi import *\nfrom xitoapi import BaseModel as Starred\n",
+}, "chain": {
+    "__init__.py": "import bases\nfrom bases import Base as Far, BaseModel\nFurther = bases.Again\nfrom .own import Own\n",
+    "own.py": "from typing import List\nfrom bases import Base\nclass Own(Base):\n    tags: List[int] = []\n",
+}}
 USES_MEDIA = """\
 from media_library import Media
 async def f(id: int):
     media = await Media.query().where("id", id).first()
     return JSONResponse({"path": media.path})
 """
+
+
+def unguarded(text):
+    """`text` without the checks after classes that may be models."""
+    return re.sub(r"[~\r]if hasattr\(.*", "", text)
 
 
 class Case(unittest.TestCase):
@@ -359,6 +384,7 @@ class Packages(Case):
         self.assertEqual(self.body(text), text)
 
     def test_unknown_classes_stay(self):
+        """Codon then checks that they are not models."""
         for text in ("from not_installed import Model\nclass A(Model): id: int\n",
                      "from not_installed import *\nclass A(Model): id: int\n",
                      "import not_installed\nclass A(not_installed.Model): id: int\n",
@@ -366,7 +392,9 @@ class Packages(Case):
                      "from shop import Nothing\nclass A(Nothing): id: int\n",
                      "from shop import Native\nclass A(Native): id: int\n"):
             with self.subTest(text):
-                self.assertEqual(self.body(text), text)
+                out = self.body(text)
+                self.assertIn("~if hasattr(A, '__xito_model__'): compile_error(\"app.py:8: this model", out)
+                self.assertEqual(unguarded(out), text)
 
     def test_models_work(self):
         head = "import media_library, shop\nfrom media_library import MediaOut\n"
@@ -379,6 +407,35 @@ class Packages(Case):
         self.assertIn("response_model=shop.Schema", self.body(
             'import shop\n@app.get("/")\ndef f() -> shop.Schema: pass\n'))
         self.fails(head + '@app.post("/")\ndef f(a: MediaOut, b: shop.Schema): pass', "a second body parameter")
+
+    def test_base_model_from_a_package(self):
+        self.packages = BASES
+        fields = "    tags: List[int] = []\n"
+        expected = self.body(f"class A(BaseModel):\n{fields}").partition("\n")[2]
+        self.assertIn("def __init__(self, *, tags: List[int] = List[int]())", expected)
+        for name in ("bases.BaseModel", "bases.Renamed", "bases.Base", "bases.Again", "bases.Dotted", "bases.Direct",
+                     "bases.Assigned", "bases.Starred", "bases.xitoapi.BaseModel", "bases.x.BaseModel",
+                     "bases.inner.Direct", "bases.inner.Assigned", "chain.Far", "chain.BaseModel", "chain.Further",
+                     "chain.bases.Base"):
+            package, _, inner = name.partition(".")
+            forms = [f"import {package}\nclass A({name}):\n", f"import {package} as p\nclass A(p.{inner}):\n",
+                     f"import {package}\nLocal = {name}\nclass A(Local):\n"]
+            if "." not in inner:
+                forms += [f"from {package} import {inner}\nclass A({inner}):\n",
+                          f"from {package} import {inner} as M\nclass A(M):\n",
+                          f"from {package} import *\nclass A({inner}):\n"]
+            for form in forms:
+                with self.subTest(form):
+                    text = self.rewrite("from typing import List\n" + form + fields)["app.py"]
+                    self.assertEqual(text.partition("class A(")[2].partition("\n")[2], expected)
+        out = self.body("import bases\nclass A(bases.Base):\n    a: int\nclass B(A):\n    b: int\n")
+        self.assertIn("def __init__(self, *, a: int, b: int)", out)
+        out = self.rewrite({"app.py": "from base import Base\nclass A(Base): a: int\n",
+                            "base.py": "from chain import Far as Base\n"})["app.py"]
+        self.assertIn("def __init__(self, *, a: int)", out)
+        self.assertIn("def __init__(self, *, tags: List[int] = List[int]())",
+                      self.build({"app.py": "from chain import Own\n"}, BASES)["chain/own.codon"])
+        self.fails("import bases\nclass A(bases.Base): a: list", "a: list needs the types inside it")
 
     def test_a_model_that_inherits_one(self):
         out = self.body("from media_library import MediaOut\nclass VideoOut(MediaOut): seconds: int\n")
@@ -535,7 +592,7 @@ class Packages(Case):
                           "a: int = Depends(shop.connect)", "a: int = Depends(not_installed.connect)", "a: Id = 1"):
             text = f"{head}def f({parameter}): pass\n"
             with self.subTest(parameter):
-                self.assertEqual(self.body(f'{text}app.get("/")(f)\n'), f'{text}app.get("/")(f)\n')
+                self.assertEqual(unguarded(self.body(f'{text}app.get("/")(f)\n')), f'{text}app.get("/")(f)\n')
                 self.body(f'{head}@app.get("/")\ndef f({parameter}): pass\n')
 
     def test_classes_that_would_have_unset_fields(self):
@@ -604,7 +661,7 @@ class Packages(Case):
         with tempfile.TemporaryDirectory() as tmp:
             file = pathlib.Path(tmp).resolve() / "app.py"
             file.write_text("from shop import Table\nclass A(Table): pass\n", "utf-8")
-            self.assertEqual(rewrite(App(file))[file], file.read_text("utf-8"))
+            self.assertEqual(unguarded(rewrite(App(file))[file]), file.read_text("utf-8"))
 
 
 @unittest.skipUnless(importlib.util.find_spec("xitosql"), "xitosql is not installed")

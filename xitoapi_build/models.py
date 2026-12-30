@@ -50,10 +50,10 @@ def lineage(app, module, cls, below=()):
     for base in cls.bases:
         name = _name(base)
         symbol = app.resolve(module, name, cls)
-        if symbol and symbol.external in BASE_MODELS:
+        meaning = app.definition(symbol)
+        if meaning and meaning.external in BASE_MODELS:
             found = []
             continue
-        meaning = app.definition(symbol)
         if meaning and isinstance(meaning.node, ast.ClassDef):
             if not meaning.module.installed or is_model(app, meaning):
                 found = lineage(app, meaning.module, meaning.node, (*below, (module, cls))) or found
@@ -505,7 +505,25 @@ def flatten(app):
     imported = {module: set() for module, _, _ in models}
     for module, cls, chain in models:
         _flatten(app, module, cls, chain, imported[module])
-    return {module.path: module.edited() for module, _, _ in models}
+    guarded = [module for module in app.modules.values() if not module.is_codon and _guard(app, module)]
+    return {module.path: module.edited() for module in [*imported, *guarded]}
+
+
+def _guard(app, module):
+    """Makes it an error if Codon finds that a class is a model where this build could not tell.
+    Such a class would share the lists and dicts in its defaults. Returns whether there was one."""
+    unclear = [cls for cls in module.nodes(ast.ClassDef) if is_model(app, Symbol(module, cls)) is None]
+    for cls in sorted(unclear, key=lambda cls: -cls.col_offset):  # an inner class can end where its owner ends
+        bases = ", ".join(ast.unparse(base) for base in cls.bases)
+        outer, name = cls, cls.name
+        while isinstance(module.parents[outer], ast.ClassDef):
+            outer = module.parents[outer]
+            name = f"{outer.name}.{name}"
+        message = f"{module.name}:{module.line(cls)}: this model did not go through 'xito build', which cannot " \
+                  f"follow {bases} to its source; inherit BaseModel from xitoapi, or a class that inherits it"
+        module.insert(end(outer), f"\r{module.indent(outer)}if hasattr({name}, '__xito_model__'): "
+                                  f"compile_error({ast.unparse(ast.Constant(message))})")
+    return bool(unclear)
 
 
 def flatten_packages(app):
@@ -526,6 +544,8 @@ def flatten_packages(app):
                 models.append((module, cls, chain))
             except BuildError as error:
                 _forbid(module, cls, error)
+        if _guard(library, module):
+            changed[module] = None
     bases = _bases([*models, *_models(app)])
     for module in reached:
         _check_isinstance(library, module, bases)
