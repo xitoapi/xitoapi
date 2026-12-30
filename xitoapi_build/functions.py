@@ -181,8 +181,8 @@ class Rewriter:
             return
         if target.attr == "on_event":
             event = call.args[0] if call and len(call.args) == 1 and not call.keywords else None
-            if not isinstance(event, ast.Constant) or event.value not in ("startup", "shutdown"):
-                raise module.error(decorator, 'on_event supports only "startup" and "shutdown"')
+            if not isinstance(event, ast.Constant) or event.value != "startup":
+                raise module.error(decorator, 'on_event supports only "startup"')
             return
         path = call.args[0] if call and call.args else None
         for keyword in call.keywords if call else []:
