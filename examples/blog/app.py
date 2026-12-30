@@ -21,6 +21,7 @@ from models import (
     PostSummary,
     PostUpdate,
 )
+from tables import Author, Comment, Post
 
 app = XitoAPI()
 
@@ -106,30 +107,9 @@ async def _load_tags_for_posts(database: Database, post_ids: List[int]) -> Dict[
 
 
 async def _fetch_post_detail(database: Database, post_id: int) -> PostDetail:
-    rows = await database.fetch(
-        """
-        SELECT
-            p.id AS post_id,
-            p.slug AS slug,
-            p.title AS title,
-            p.body AS body,
-            p.published AS published,
-            p.published_at AS published_at,
-            p.created_at AS post_created_at,
-            p.updated_at AS post_updated_at,
-            a.id AS author_id,
-            a.username AS author_username,
-            a.display_name AS author_display_name
-        FROM posts p
-        INNER JOIN authors a ON a.id = p.author_id
-        WHERE p.id = ?
-        LIMIT 1
-        """,
-        post_id,
-    )
-    if not rows:
+    post = await Post.query().where("id", post_id).with_(Post.author).first()
+    if post is None or post.author is None:
         raise HTTPException(404, "Post not found")
-    row = rows[0]
     tags_map = await _load_tags_for_posts(database, [post_id])
     comment_rows = await database.fetch(
         """
@@ -163,18 +143,18 @@ async def _fetch_post_detail(database: Database, post_id: int) -> PostDetail:
         for c in comment_rows
     ]
     return PostDetail(
-        id=row.get_int("post_id"),
-        slug=row.get_str("slug"),
-        title=row.get_str("title"),
-        body=row.get_str("body"),
-        published=row.get_bool("published"),
-        published_at=None if row.is_null("published_at") else row.get_str("published_at"),
-        created_at=row.get_str("post_created_at"),
-        updated_at=row.get_str("post_updated_at"),
+        id=post.id,
+        slug=post.slug,
+        title=post.title,
+        body=post.body,
+        published=post.published,
+        published_at=post.published_at,
+        created_at=post.created_at,
+        updated_at=post.updated_at,
         author=AuthorSummary(
-            id=row.get_int("author_id"),
-            username=row.get_str("author_username"),
-            display_name=row.get_str("author_display_name"),
+            id=post.author.id,
+            username=post.author.username,
+            display_name=post.author.display_name,
         ),
         tags=tags_map.get(post_id, []),
         comments=comments,
@@ -193,44 +173,29 @@ async def health(database: DBDep) -> HealthOut:
 
 
 @app.post("/authors", status_code=201)
-async def create_author(payload: AuthorCreate, database: DBDep) -> AuthorCreated:
+async def create_author(payload: AuthorCreate) -> AuthorCreated:
     username = payload.username.strip()
     display_name = payload.display_name.strip()
     if not username or not display_name:
         raise HTTPException(422, "username and display_name must not be empty")
-    token = generate_token()
     try:
-        if payload.bio is None:
-            res = await database.execute(
-                "INSERT INTO authors (username, display_name, bio, api_token) VALUES (?, ?, NULL, ?)",
-                username,
-                display_name,
-                token,
-            )
-        else:
-            res = await database.execute(
-                "INSERT INTO authors (username, display_name, bio, api_token) VALUES (?, ?, ?, ?)",
-                username,
-                display_name,
-                payload.bio.__val__(),
-                token,
-            )
+        author = await Author.query().create(
+            username=username,
+            display_name=display_name,
+            bio=payload.bio,
+            api_token=generate_token(),
+        )
     except MySQLError as err:
         if err.code == 1062:
             raise HTTPException(409, "Username already exists")
         raise HTTPException(500, "Database error")
-    rows = await database.fetch(
-        "SELECT id, username, display_name, bio, created_at FROM authors WHERE id = ?",
-        res.last_insert_id,
-    )
-    row = rows[0]
     return AuthorCreated(
-        id=row.get_int("id"),
-        username=row.get_str("username"),
-        display_name=row.get_str("display_name"),
-        bio=None if row.is_null("bio") else row.get_str("bio"),
-        api_token=token,
-        created_at=row.get_str("created_at"),
+        id=author.id,
+        username=author.username,
+        display_name=author.display_name,
+        bio=author.bio,
+        api_token=author.api_token,
+        created_at=author.created_at,
     )
 
 
@@ -534,10 +499,10 @@ async def update_post(
 
 @app.delete("/posts/{post_id}", status_code=204)
 async def delete_post(post_id: int, author: AuthorDep, database: DBDep) -> None:
-    rows = await database.fetch("SELECT author_id FROM posts WHERE id = ? LIMIT 1", post_id)
-    if not rows:
+    post = await Post.query().where("id", post_id).first()
+    if post is None:
         raise HTTPException(404, "Post not found")
-    if rows[0].get_int("author_id") != author.id:
+    if post.author_id != author.id:
         raise HTTPException(403, "Only the post author can delete this post")
     await database.execute("DELETE FROM posts WHERE id = ?", post_id)
 
@@ -547,37 +512,26 @@ async def create_comment(
     post_id: int,
     payload: CommentCreate,
     author: AuthorDep,
-    database: DBDep,
 ) -> CommentOut:
     body = payload.body.strip()
     if not body:
         raise HTTPException(422, "Comment body must not be empty")
     try:
-        res = await database.execute(
-            "INSERT INTO comments (post_id, author_id, body) VALUES (?, ?, ?)",
-            post_id,
-            author.id,
-            body,
-        )
+        comment = await Comment.query().create(post_id=post_id, author_id=author.id, body=body)
     except MySQLError as err:
         if err.code == 1452:
             raise HTTPException(404, "Post not found")
         raise HTTPException(500, "Database error")
-    rows = await database.fetch(
-        "SELECT id, post_id, body, created_at FROM comments WHERE id = ?",
-        res.last_insert_id,
-    )
-    row = rows[0]
     return CommentOut(
-        id=row.get_int("id"),
-        post_id=row.get_int("post_id"),
+        id=comment.id,
+        post_id=comment.post_id,
         author=AuthorSummary(
             id=author.id,
             username=author.username,
             display_name=author.display_name,
         ),
-        body=row.get_str("body"),
-        created_at=row.get_str("created_at"),
+        body=comment.body,
+        created_at=comment.created_at,
     )
 
 
@@ -587,8 +541,8 @@ async def list_comments(
     paging: PaginationDep,
     database: DBDep,
 ) -> CommentList:
-    post_rows = await database.fetch("SELECT id FROM posts WHERE id = ? LIMIT 1", post_id)
-    if not post_rows:
+    post = await Post.query().where("id", post_id).first()
+    if post is None:
         raise HTTPException(404, "Post not found")
     count_rows = await database.fetch(
         "SELECT COUNT(*) AS total FROM comments WHERE post_id = ?",
@@ -645,21 +599,10 @@ async def delete_comment(
     author: AuthorDep,
     database: DBDep,
 ) -> None:
-    rows = await database.fetch(
-        """
-        SELECT c.author_id AS comment_author_id, p.author_id AS post_author_id
-        FROM comments c
-        INNER JOIN posts p ON p.id = c.post_id
-        WHERE c.id = ? AND c.post_id = ?
-        LIMIT 1
-        """,
-        comment_id,
-        post_id,
-    )
-    if not rows:
+    comment = await Comment.query().where("id", comment_id).where("post_id", post_id).with_(Comment.post).first()
+    if comment is None or comment.post is None:
         raise HTTPException(404, "Comment not found")
-    row = rows[0]
-    if row.get_int("comment_author_id") != author.id and row.get_int("post_author_id") != author.id:
+    if comment.author_id != author.id and comment.post.author_id != author.id:
         raise HTTPException(403, "Only the comment author or post author can delete this comment")
     await database.execute("DELETE FROM comments WHERE id = ?", comment_id)
 

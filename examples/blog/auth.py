@@ -1,7 +1,8 @@
-from xitoapi import Depends, HTTPException, Request
+from xitoapi import HTTPException, Request
 from xitosql import Database
 
 from db import db
+from tables import Author
 
 
 class CurrentAuthor:
@@ -24,10 +25,7 @@ def generate_token() -> str:
         return stream.read(24).hex()
 
 
-async def get_current_author(
-    request: Request,
-    database: Database = Depends(get_db),
-) -> CurrentAuthor:
+async def get_current_author(request: Request) -> CurrentAuthor:
     header = request.headers.get("authorization", "")
     if not header.startswith("Bearer "):
         raise HTTPException(
@@ -42,19 +40,11 @@ async def get_current_author(
             "Empty bearer token",
             headers={"WWW-Authenticate": "Bearer"},
         )
-    rows = await database.fetch(
-        "SELECT id, username, display_name FROM authors WHERE api_token = ? LIMIT 1",
-        token,
-    )
-    if not rows:
+    author = await Author.query().where("api_token", token).first()
+    if author is None:
         raise HTTPException(
             401,
             "Invalid API token",
             headers={"WWW-Authenticate": "Bearer"},
         )
-    row = rows[0]
-    return CurrentAuthor(
-        row.get_int("id"),
-        row.get_str("username"),
-        row.get_str("display_name"),
-    )
+    return CurrentAuthor(author.id, author.username, author.display_name)
