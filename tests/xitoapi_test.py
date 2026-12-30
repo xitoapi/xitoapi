@@ -275,6 +275,92 @@ class Build(Client):
             self.assertEqual((self.dir / name).read_text("utf-8"), text)
         self.assertEqual(sorted(p.name for p in self.dir.iterdir()), ["app.py", "build", "shop"])
 
+    def test_base_model_from_a_package(self):
+        self.path = f"{self.path}{os.pathsep}{self.dir / 'packages'}"
+        self.write({
+            "packages/bases-1.dist-info/METADATA": "Metadata-Version: 2.1\nName: bases\nVersion: 1\n",
+            "packages/bases-1.dist-info/entry_points.txt": "[xito.packages]\nbases = bases\n",
+            "packages/bases/__init__.py": "from xitoapi import BaseModel\nBase = BaseModel\n"})
+        self.serve("""\
+            import sys
+            import bases
+            from bases import BaseModel as Renamed, Base
+            class A(bases.BaseModel):
+                tags: List[int] = []
+            class B(Renamed):
+                tags: Dict[str, int] = {}
+            class C(Base):
+                tags: List[int] = []
+            class D(C):
+                more: List[int] = [1]
+            @app.get("/")
+            def f() -> JSON:
+                a, b, c, d = A(), B(), C(), D()
+                a.tags.append(1)
+                b.tags[str(len(b.tags))] = 1
+                c.tags.append(1)
+                d.tags.append(1)
+                d.more.append(1)
+                return JSON([JSON(len(a.tags)), JSON(len(b.tags)), JSON(len(c.tags)), JSON(len(d.tags)), JSON(len(d.more))])
+            @app.post("/")
+            def g(a: A) -> A:
+                a.tags.append(1)
+                return a
+            app.run(port=int(sys.argv[1]))
+            """)
+        for _ in range(3):
+            self.assertEqual(self.get("/"), (200, [1, 1, 1, 1, 2]))
+            self.assertEqual(self.ask("POST", "/", {})[::2], (200, {"tags": [1]}))
+
+    def test_a_model_that_was_not_rewritten(self):
+        self.path = f"{self.path}{os.pathsep}{self.dir / 'packages'}"
+        self.write({
+            "packages/bases-1.dist-info/METADATA": "Metadata-Version: 2.1\nName: bases\nVersion: 1\n",
+            "packages/bases-1.dist-info/entry_points.txt": "[xito.packages]\nbases = bases\n",
+            "packages/bases/__init__.py": "",
+            "packages/bases/own.py": "from xitoapi import BaseModel\nclass Own(BaseModel):\n    n: int = 1\n"
+                                     "class NS:\n    class Base(BaseModel):\n        n: int = 1\n",
+            "packages/bases/either.py": "if True:\n    from .own import Own as Base\n"
+                                        "else:\n    from xitoapi import BaseModel as Base\n",
+            "packages/bases/twice.py": "class Base: pass\nfrom xitoapi import BaseModel as Base\n",
+            "packages/bases/native.codon": "from C import puts(cobj)\nfrom xitoapi import BaseModel\n"
+                                           "from .own import Own\nclass Table[T]: pass\nclass Plain: pass\n",
+            "packages/bases/inside.py": "from typing import List\nfrom .either import Base\n"
+                                        "class Inside(Base):\n    tags: List[int] = []\n"})
+        use = "    a = {}()\n    a.tags.append(1)\n    return a.tags\n"
+        tags = "    tags: List[int] = []\n"
+        for module, base in (("own", "NS.Base"), ("either", "Base"), ("twice", "Base"), ("native", "BaseModel"),
+                             ("native", "Own")):
+            head = f"import bases.{module} as b\n"
+            route = "@app.get('/')\ndef f() -> List[int]:\n"
+            for text in (f"{head}class A(b.{base}):\n{tags}{route}{use.format('A')}",
+                         f"{head}class M(b.{base}): pass\nclass A(M):\n{tags}{route}{use.format('A')}",
+                         f"{head}class O:\n    class A(b.{base}):\n    {tags}{route}{use.format('O.A')}",
+                         f"{head}{route}    class A(b.{base}):\n    {tags}{use.format('A')}"):
+                with self.subTest(text):
+                    self.fails(text, "this model did not go through 'xito build'", f"cannot follow b.{base} to its source")
+        self.fails(f"from bases.inside import Inside\n{route}{use.format('Inside')}",
+                   "inside.py:3: this model did not go through 'xito build'")
+
+        # Codon tells that these are not models.
+        self.serve("""\
+            import sys
+            import bases.native as b
+            class Row(b.Table):
+                n: int
+            class Point(b.Plain):
+                n: int
+                def __init__(self, n: int): self.n = n
+            @app.get("/")
+            def f(p: Point = Depends()) -> int:
+                class Local(b.Plain):
+                    def __init__(self): pass
+                Local()
+                return p.n
+            app.run(port=int(sys.argv[1]))
+            """)
+        self.assertEqual(self.get("/?n=4"), (200, 4))
+
     def test_models_of_an_installed_package(self):
         packages = self.dir / "packages"
         self.write({
