@@ -367,7 +367,7 @@ def other() -> Optional[int]: return 1
                 ("XitoAPI(lifespan=1)", "lifespan is not supported", 1),
                 ("app.add_middleware(1)", "app.add_middleware is not supported", 1),
                 ('@app.head("/")\ndef f(): pass', "app.head is not supported", 1),
-                ('@app.on_event("shutdown")\ndef f(): pass', 'only "startup"', 1),
+                ('@app.on_event("other")\ndef f(): pass', 'only "startup" and "shutdown"', 1),
                 ('@app.get("/", tags=["a"])\ndef f(): pass', "get(tags=...) is not supported", 1),
                 (route + "def f(x): pass", "the parameter x needs a type", 2),
                 (route + "def f(x: dict): pass", "x: dict needs the types inside it", 2),

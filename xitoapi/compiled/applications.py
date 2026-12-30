@@ -152,11 +152,17 @@ class XitoAPI:
         return _Register[M](self._app, method, path, status_code)
 
     def on_event(self, event: str):
-        """Runs a function in each worker before it accepts requests. The event is "startup"."""
-        def register(fn, app):
-            app.on_startup.append(_Hook(fn).call)
+        """Runs a function in each worker on "startup" or "shutdown"."""
+        if event == "startup":
+            hooks = self._app.on_startup
+        elif event == "shutdown":
+            hooks = self._app.on_shutdown
+        else:
+            raise ValueError('on_event supports only "startup" and "shutdown"')
+        def register(fn, hooks):
+            hooks.append(_Hook(fn).call)
             return fn
-        return register(app=self._app, ...)
+        return register(hooks=hooks, ...)
 
     def run(self, host: str = "127.0.0.1", port: int = 8000, workers: int = 1):
         """Serves until stopped. `workers=0` runs one process per CPU core."""
