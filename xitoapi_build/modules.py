@@ -1,6 +1,8 @@
 """The modules of an app: finds them, resolves names across them, edits their source."""
 import ast
 import builtins
+import contextlib
+import importlib.util
 import pathlib
 import re
 import sys
@@ -70,7 +72,13 @@ class Module:
 
     @property
     def is_codon(self):
-        return self.path.suffix == ".codon"
+        # Codon gets the .py files of a package as links that end in .codon.
+        return self.path.resolve().suffix == ".codon"
+
+    @property
+    def installed(self):
+        """Whether this is part of an installed package, not of the app."""
+        return isinstance(self.app, Library)
 
     def line(self, node):
         """The line in the file as the author wrote it."""
@@ -181,6 +189,16 @@ class Module:
         star = re.compile(rb"(?:#[^\n]*|[^#*])*(\*\s*,)").match(self._data, a, self._offset(last))
         self._edits.append((*star.span(1), "\n" * star[1].count(b"\n")))
 
+    @contextlib.contextmanager
+    def all_or_nothing(self):
+        """Drops the edits made inside if they end in an error."""
+        count = len(self._edits)
+        try:
+            yield
+        except BuildError:
+            del self._edits[count:]
+            raise
+
     def edited(self):
         out, at = [], 0
         for a, b, text in sorted(self._edits, key=lambda edit: edit[:2]):  # keeps insertion order
@@ -195,9 +213,28 @@ _IMPORT = re.compile(r"(?:^|[;:])[ \t]*(?:from[ \t]*(\.*)[ \t]*([\w.]*)[ \t]+imp
                      r"|import[ \t]+([^\n;]*))", re.M)
 
 
+def _follow(text, path, root):
+    """Whether the source `text` of `path` imports XitoAPI, and the files it imports. `root` is
+    where absolute imports start. It does not parse `text`, which may have syntax of Codon alone."""
+    uses, files = False, []
+    for dots, package, names, modules in _IMPORT.findall(text.replace("\\\n", " ")):
+        base = path.parents[len(dots) - 1] if 0 < len(dots) <= len(path.parents) else root
+        places = [part.split()[0].split(".") for part in modules.split(",") if part.split()]
+        if not modules:
+            start = package.split(".") if package else []
+            places = [start, *([*start, name] for name in re.findall(r"\w+", names))]
+        for place in places:
+            if not dots and place and place[0] == "xitoapi":
+                uses = True
+                continue
+            for n in range(len(place) + 1):
+                target = base.joinpath(*place[:n])
+                files += [found for found in (_file(target / "__init__"), n and _file(target)) if found]
+    return uses, files
+
+
 def uses_xitoapi(file):
-    """Whether `file`, or a module of the app that it reaches, imports XitoAPI. It does not
-    parse them, because an app on Xito alone may have syntax that Python does not."""
+    """Whether `file`, or a module of the app that it reaches, imports XitoAPI."""
     file = pathlib.Path(file).resolve()
     seen, left = set(), [file]
     while left:
@@ -205,19 +242,10 @@ def uses_xitoapi(file):
         if path in seen:
             continue
         seen.add(path)
-        text = path.read_text("utf-8", errors="replace").replace("\\\n", " ")
-        for dots, package, names, modules in _IMPORT.findall(text):
-            base = path.parents[len(dots) - 1] if 0 < len(dots) <= len(path.parents) else file.parent
-            places = [part.split()[0].split(".") for part in modules.split(",") if part.split()]
-            if not modules:
-                start = package.split(".") if package else []
-                places = [start, *([*start, name] for name in re.findall(r"\w+", names))]
-            for place in places:
-                if not dots and place and place[0] == "xitoapi":
-                    return True
-                for n in range(len(place) + 1):
-                    target = base.joinpath(*place[:n])
-                    left += [found for found in (_file(target / "__init__"), n and _file(target)) if found]
+        uses, files = _follow(path.read_text("utf-8", errors="replace"), path, file.parent)
+        if uses:
+            return True
+        left += files
     return False
 
 
@@ -236,8 +264,11 @@ class App:
         self.modules = {}
         self._load(self.file)
 
+    def _name(self, path):
+        return self.shown / path.relative_to(self.root)
+
     def _read(self, path):
-        name = self.shown / path.relative_to(self.root)
+        name = self._name(path)
         source = self._sources.get(path)
         if source is None:
             try:
@@ -411,8 +442,8 @@ class App:
 
 
 class Library(App):
-    """The installed packages in the directory that Codon imports from. It only reads them,
-    and only the files that a name leads to."""
+    """The installed packages in the directory that Codon imports from. It loads only the files
+    that are asked for, and never changes them."""
 
     _outside = ("xitoapi",)
 
@@ -422,6 +453,10 @@ class Library(App):
         self.library = self
         self.modules = {}
         self._found = {}
+        self.unsupported = {}  # by (module, class) of a model: the reason, or None
+
+    def _name(self, path):
+        return path.resolve()
 
     def _load(self, path):
         if path not in self.modules:
@@ -430,6 +465,32 @@ class Library(App):
     def _module(self, path):
         self._load(path)
         return self.modules[path]
+
+    def reached(self, app):
+        """The modules that `app` imports, directly or not, if one of them uses XitoAPI."""
+        uses, seen, left = False, {}, []
+        for module in app.modules.values():
+            files = _follow(module.source, module.path, self.root)[1]
+            left += [file for file in files if self.root in file.parents]
+        while left:
+            path = left.pop()
+            if path not in seen:
+                seen[path] = None
+                found, files = _follow(path.read_text("utf-8", errors="replace"), path, self.root)
+                uses = uses or found
+                left += files
+        modules = []
+        for path in seen if uses else ():
+            try:
+                modules.append(self._module(path))
+            except (BuildError, ValueError):  # such as syntax that only Codon has
+                pass
+        return modules
+
+    def relative(self, module, target):
+        parts = self.dotted(target)
+        same = module.app is self and self.dotted(module.path)[:1] == parts[:1]
+        return super().relative(module, target) if same else ".".join(parts)
 
     def resolve(self, module, expression, at=None):
         try:
@@ -466,6 +527,23 @@ class Library(App):
         if self.find(None, 0, ".".join(inner)) or self.root.joinpath(*inner).is_dir():
             return Symbol(package=inner)
         return None
+
+
+class Installed(Library):
+    """The packages that Python would import, for an app that runs without a build. `root` is an
+    empty directory for links to them."""
+
+    def _place(self, module, level, name, node):
+        top = name.split(".")[0]
+        link = self.root / top
+        if not level and top and not link.is_symlink():
+            try:
+                spec = importlib.util.find_spec(top)
+            except ValueError:  # such as __main__
+                spec = None
+            if spec and spec.submodule_search_locations:
+                link.symlink_to(pathlib.Path(list(spec.submodule_search_locations)[0]).resolve())
+        return super()._place(module, level, name, node)
 
 
 def _file(place):

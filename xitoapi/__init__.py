@@ -21,7 +21,7 @@ except ModuleNotFoundError as error:
     raise ModuleNotFoundError(f"no module named '{error.name}', which XitoAPI apps need to run on Python. "
                               "Install it with: pip install 'xitoapi[dev]'", name=error.name) from None
 
-from xitoapi_build import App, BuildError, rewrite
+from xitoapi_build import BuildError, check
 
 __all__ = ["BaseModel", "Depends", "HTMLResponse", "HTTPException", "JSON", "JSONResponse",
            "PlainTextResponse", "Query", "RedirectResponse", "Request", "Response", "XitoAPI"]
@@ -63,7 +63,7 @@ class XitoAPI(FastAPI):
         # Only for a module in the app's own directory is it known where that directory is.
         if caller.get("__file__") and not caller.get("__package__"):
             try:
-                rewrite(App(caller["__file__"]))
+                check(caller["__file__"])
             except BuildError as error:
                 if caller["__name__"] != "__main__":
                     raise

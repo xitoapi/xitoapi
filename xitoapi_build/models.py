@@ -7,7 +7,7 @@ import ast
 import copy
 import symtable
 
-from .modules import FUNCTIONS, Symbol, end, is_library, start
+from .modules import FUNCTIONS, BuildError, Symbol, end, is_library, start
 
 # A package can also import it from the module that defines it.
 BASE_MODELS = {"xitoapi.BaseModel", "xitoapi.models.BaseModel"}
@@ -52,12 +52,13 @@ def lineage(app, module, cls, below=()):
         symbol = app.resolve(module, name, cls)
         if symbol and symbol.external in BASE_MODELS:
             found = []
-        elif symbol and isinstance(symbol.node, ast.ClassDef):
-            found = lineage(app, symbol.module, symbol.node, (*below, (module, cls))) or found
+            continue
+        meaning = app.definition(symbol)
+        if meaning and isinstance(meaning.node, ast.ClassDef):
+            if not meaning.module.installed or is_model(app, meaning):
+                found = lineage(app, meaning.module, meaning.node, (*below, (module, cls))) or found
         elif symbol and symbol.external:
-            if is_model(app, symbol):
-                raise module.error(cls, f"the base class {ast.unparse(base)} of {cls.name} is a model from an "
-                                        "installed package, which is not supported yet; define the model in the app")
+            continue
         elif symbol or not _from_package(app, module, name, cls):
             raise module.error(cls, f"cannot tell what the base class {ast.unparse(base)} of {cls.name} is")
     if found is None:
@@ -88,9 +89,35 @@ def not_json(app, module, annotation, at, seen=()):
             model = is_model(app, symbol)
             if model is None:
                 return f"cannot tell whether {name} is a model, because the source of a base class cannot be followed"
-            if model and symbol.module.app is not app:
-                return f"{name} is a model from an installed package, which is not supported yet"
+            if model and symbol.module.installed:
+                reason = _unsupported(app, symbol)
+                if reason:
+                    return reason
+            if not model and _is_installed(app, symbol):
+                return f"{name} is not a model, which is a class that inherits BaseModel"
     return None
+
+
+def _is_installed(app, symbol, below=()):
+    """Whether this class, or one it inherits, comes from an installed package."""
+    if symbol is None or symbol in below or not isinstance(symbol.node, ast.ClassDef):
+        return False
+    return symbol.module.installed or any(
+        _is_installed(app, app.definition(app.resolve(symbol.module, _name(base), symbol.node)), (*below, symbol))
+        for base in symbol.node.bases)
+
+
+def _unsupported(app, symbol):
+    """Why this model of an installed package cannot be compiled, or None."""
+    known, key = symbol.module.app.unsupported, (symbol.module, symbol.node)
+    if key not in known:
+        known[key] = None  # for a model that has itself in a field
+        try:
+            for module, cls in lineage(app, *key):
+                _Model(app, module, cls)
+        except BuildError as error:
+            known[key] = f"{error.path}:{error.line}: {error.message}"
+    return known[key]
 
 
 def not_created(app, symbol):
@@ -103,7 +130,7 @@ def not_created(app, symbol):
         if symbol.external or symbol in seen:
             continue
         seen.add(symbol)
-        installed = installed or symbol.module.app is not app
+        installed = installed or symbol.module.installed
         for node in symbol.node.body:
             if isinstance(node, FUNCTIONS) and node.name == "__init__":
                 return None
@@ -245,6 +272,11 @@ class _Copy:
         self.app, self.module, self.cls = app, module, cls
         self.imports = {}
 
+    def _means(self, name, meaning):
+        """Whether `name` stands for `meaning` at the class that gets the copy."""
+        ours = self.app.resolve(self.module, ast.Name(name), self.cls)
+        return ours == meaning or ours is not None and self.app.definition(ours) == meaning
+
     def _alias(self, source, base, name):
         """The name to use for what `name` means at `base`."""
         theirs, ours = source.scope_of(name, base), self.module.scope_of(name, self.cls)
@@ -257,16 +289,17 @@ class _Copy:
         if theirs is None and (meaning is None or is_library(meaning)):
             if ours is None:
                 return name
-            if self.app.resolve(self.module, ast.Name(name), self.cls) == meaning:
+            if self._means(name, meaning):
                 return name
             raise self.module.error(self.cls, f"'{name}' does not mean the same here as in {base.name}")
         if theirs is not None and not isinstance(theirs, ast.Module):
             raise self.module.error(self.cls, f"{base.name} uses '{name}', which is defined inside a function")
-        if meaning and meaning == self.app.resolve(self.module, ast.Name(name), self.cls):
+        if meaning and self._means(name, meaning):
             return name
-        alias = "_xito_" + "_".join(source.path.relative_to(self.app.root).with_suffix("").parts) + f"_{name}"
+        alias = "_xito_" + "_".join(source.path.relative_to(source.app.root).with_suffix("").parts) + f"_{name}"
         origin = source.bindings(source.tree).get(name, [])
-        if len(origin) == 1 and isinstance(origin[0][0], ast.Import) and meaning and meaning.external:
+        if len(origin) == 1 and isinstance(origin[0][0], ast.Import) and meaning \
+                and (meaning.external or source.installed):
             if not origin[0][1].asname and "." in origin[0][1].name:
                 raise self.module.error(self.cls, f"{base.name} uses '{name}'; "
                                                   f"import it as 'import {origin[0][1].name} as ...'")
@@ -275,7 +308,7 @@ class _Copy:
             owner, _, original = meaning.external.rpartition(".")
             text = f"from {owner} import {original} as {alias}"
         else:
-            text = f"from {self.app.relative(self.module, source.path)} import {name} as {alias}"
+            text = f"from {source.app.relative(self.module, source.path)} import {name} as {alias}"
         self.imports[alias] = text
         return alias
 
@@ -315,6 +348,13 @@ def _check_method(module, cls, node):
             raise module.error(part, f"model {cls.name}: {part.id} is not supported")
 
 
+def _body_indent(module, cls):
+    """Whether the body of `cls` starts on the line of its name, and the indent for its lines."""
+    first = cls.body[0]
+    one_line = first.lineno == cls.lineno or not module.indent(first).isspace()
+    return one_line, module.indent(cls) + "    " if one_line else module.indent(first)
+
+
 def _flatten(app, module, cls, chain, imported):
     """`imported` has the lines already added to the module. Codon loses a name imported twice."""
     models = [(m, c, _Model(app, m, c)) for m, c in chain]
@@ -338,8 +378,7 @@ def _flatten(app, module, cls, chain, imported):
 
     outer = module.indent(cls)
     first, last = cls.body[0], cls.body[-1]
-    one_line = first.lineno == cls.lineno or not module.indent(first).isspace()
-    inner = outer + "    " if one_line else module.indent(first)
+    one_line, inner = _body_indent(module, cls)
     at_module_level = module.scope_of(cls.name, cls) is module.tree and isinstance(
         module.parents[cls], ast.Module)
 
@@ -387,26 +426,70 @@ def _flatten(app, module, cls, chain, imported):
     module.insert(end(last), "".join(f"\r{inner}{line}" for line in made))
 
 
+def _check_isinstance(app, module, bases):
+    for call in module.nodes(ast.Call):
+        if isinstance(call.func, ast.Name) and call.func.id in ("isinstance", "issubclass") and len(call.args) == 2:
+            kinds = call.args[1].elts if isinstance(call.args[1], ast.Tuple) else [call.args[1]]
+            for kind in kinds:
+                symbol = app.definition(app.resolve(module, kind))
+                if symbol and (symbol.module, symbol.node) in bases:
+                    raise module.error(call, f"{call.func.id} with {symbol.node.name}: compiled models "
+                                             "do not inherit, so this would be False for its subclasses")
+
+
+def _models(app):
+    """(module, class, its lineage) of each model in the app."""
+    found = ((module, cls, lineage(app, module, cls))
+             for module in app.modules.values() for cls in module.nodes(ast.ClassDef))
+    return [model for model in found if model[2]]
+
+
+def _bases(models):
+    return {base for _, _, chain in models for base in chain[:-1]}
+
+
 def flatten(app):
     """The new source of each module that has models."""
-    bases = set()
-    models = []
+    models = _models(app)
+    bases = _bases(models)
     for module in app.modules.values():
-        for cls in module.nodes(ast.ClassDef):
-            chain = lineage(app, module, cls)
-            if chain:
-                models.append((module, cls, chain))
-                bases.update(chain[:-1])
-    for module in app.modules.values():
-        for call in module.nodes(ast.Call):
-            if isinstance(call.func, ast.Name) and call.func.id in ("isinstance", "issubclass") and len(call.args) == 2:
-                kinds = call.args[1].elts if isinstance(call.args[1], ast.Tuple) else [call.args[1]]
-                for kind in kinds:
-                    symbol = app.resolve(module, kind)
-                    if symbol and (symbol.module, symbol.node) in bases:
-                        raise module.error(call, f"{call.func.id} with {symbol.node.name}: compiled models "
-                                                 "do not inherit, so this would be False for its subclasses")
+        _check_isinstance(app, module, bases)
     imported = {module: set() for module, _, _ in models}
     for module, cls, chain in models:
         _flatten(app, module, cls, chain, imported[module])
     return {module.path: module.edited() for module, _, _ in models}
+
+
+def flatten_packages(app):
+    """(module, new source) of each module with models in the installed packages that the app uses."""
+    library = app.library
+    reached = library.reached(app)
+    models, changed = [], {}
+    for module in reached:
+        imported = set()
+        for cls in module.nodes(ast.ClassDef):
+            if not is_model(library, Symbol(module, cls)):
+                continue
+            changed[module] = None
+            try:
+                with module.all_or_nothing():
+                    chain = lineage(library, module, cls)
+                    _flatten(library, module, cls, chain, imported)
+                models.append((module, cls, chain))
+            except BuildError as error:
+                _forbid(module, cls, error)
+    bases = _bases([*models, *_models(app)])
+    for module in reached:
+        _check_isinstance(library, module, bases)
+    return [(module, module.edited()) for module in changed]
+
+
+def _forbid(module, cls, error):
+    """Makes it an error to create this model, which the app may never do."""
+    if any(isinstance(node, FUNCTIONS) and node.name == "__init__" for node in cls.body):
+        return
+    one_line, inner = _body_indent(module, cls)
+    if one_line:
+        module.insert(start(cls.body[0]), f"\r{inner}")
+    message = ast.unparse(ast.Constant(f"{error.path}:{error.line}: {error.message}"))
+    module.insert(end(cls.body[-1]), f"\r{inner}def __init__(self, *args, **kwargs): compile_error({message})")

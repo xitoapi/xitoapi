@@ -9,7 +9,7 @@ import unittest
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))
 from xito_cli import link
-from xitoapi_build import App, BuildError, Library, rewrite
+from xitoapi_build import App, BuildError, Library, check, prepare, rewrite
 from xitoapi_build.modules import uses_xitoapi
 
 HEAD = """\
@@ -62,7 +62,24 @@ PACKAGE = {
 MEDIA = {
     "__init__.py": "from .models import Media\nfrom .schemas import MediaOut\n",
     "models.py": "from shop import Table\nclass Media(Table):\n    id: int\n    path: str\n",
-    "schemas.py": "from xitoapi import BaseModel\nclass MediaOut(BaseModel):\n    id: int\n",
+    "schemas.py": """\
+        from typing import List, Optional
+        from shop.schemas import Schema
+        from xitoapi import BaseModel
+        from .models import Media
+        LIMIT = 10
+        class MediaOut(BaseModel):
+            id: int
+            tags: List[str] = []
+            limit: int = LIMIT
+        class Album(Schema):
+            media: "List[MediaOut]"
+        class Bad(BaseModel):
+            media: Media
+        class Holder(BaseModel):
+            bad: Optional[Bad] = None
+        def bad(): return Bad(media=Media())
+        """,
 }
 USES_MEDIA = """\
 from media_library import Media
@@ -340,10 +357,6 @@ class Packages(Case):
         self.body(USES_MEDIA.replace("async def", '@app.get("/")\nasync def'))
         text = "from media_library import Media\nclass Video(Media): seconds: int\n"
         self.assertEqual(self.body(text), text)
-        self.fails("from media_library import MediaOut\nclass VideoOut(MediaOut): seconds: int\n",
-                   "is a model from an installed package, which is not supported yet", 2)
-        self.fails('from media_library import MediaOut\n@app.post("/")\ndef f(media: MediaOut): pass\n',
-                   "MediaOut is a model from an installed package, which is not supported yet", 3)
 
     def test_unknown_classes_stay(self):
         for text in ("from not_installed import Model\nclass A(Model): id: int\n",
@@ -355,14 +368,119 @@ class Packages(Case):
             with self.subTest(text):
                 self.assertEqual(self.body(text), text)
 
-    def test_models_are_rejected(self):
-        for text in ("from shop import Schema\nclass A(Schema): pass",
-                     "from shop import Child\nclass A(Child): pass",
-                     "from shop.schemas import Other\nclass A(Other): pass",
-                     "from shop import *\nclass A(Child): pass"):
-            with self.subTest(text):
-                self.fails(text, "is a model from an installed package, which is not supported yet; "
-                                 "define the model in the app", 2)
+    def test_models_work(self):
+        head = "import media_library, shop\nfrom media_library import MediaOut\n"
+        for use in ('@app.post("/")\ndef f(m: MediaOut) -> List[MediaOut]: return [m]\n',
+                    '@app.post("/")\ndef f(m: List[media_library.MediaOut]) -> shop.Schemas: pass\n',
+                    '@app.get("/", response_model=Optional[MediaOut])\ndef f(): pass\n',
+                    "class A(BaseModel):\n    m: Dict[str, MediaOut] = {}\n"):
+            with self.subTest(use):
+                self.body(head + use)
+        self.assertIn("response_model=shop.Schema", self.body(
+            'import shop\n@app.get("/")\ndef f() -> shop.Schema: pass\n'))
+        self.fails(head + '@app.post("/")\ndef f(a: MediaOut, b: shop.Schema): pass', "a second body parameter")
+
+    def test_a_model_that_inherits_one(self):
+        out = self.body("from media_library import MediaOut\nclass VideoOut(MediaOut): seconds: int\n")
+        name = "_xito_media_library_schemas_LIMIT"
+        self.assertIn(f"from media_library.schemas import LIMIT as {name}~", out)
+        self.assertIn("class VideoOut(_xito_BaseModel):", out)
+        self.assertIn("def __init__(self, *, id: int, tags: List[str] = List[str](), "
+                      f"limit: int = {name}, seconds: int):", out)
+        nested = self.rewrite({"app.py": "from a.b import C\n",
+                               "a/b.py": "from media_library.schemas import Album\nclass C(Album): pass\n"})["a/b.py"]
+        self.assertIn("from media_library.schemas import MediaOut as _xito_media_library_schemas_MediaOut", nested)
+
+    def test_unsupported_models(self):
+        for use, line in (("class A(Bad): pass", 2), ('@app.post("/")\ndef f(m: Bad): pass', 3),
+                          ('@app.get("/")\ndef f() -> List[Bad]: pass', 2),
+                          ('@app.post("/")\ndef f(m: Holder): pass', 3)):
+            with self.subTest(use), self.assertRaises(BuildError) as raised:
+                self.body(f"from media_library.schemas import Bad, Holder\n{use}")
+            self.assertRegex(str(raised.exception), r"schemas\.py:13: .*Media is not a model")
+
+    def build(self, files, packages=None, whole=False):
+        """What `xito build` hands to Codon: the source of each package file it changed.
+        `whole` links the directory of a package instead of its files, as CODON_PATH does."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp).resolve()
+            sources = {}
+            for package, texts in (packages or self.packages).items():
+                for name, text in texts.items():
+                    path = root / package / name
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    path.write_text(textwrap.dedent(text), "utf-8")
+                    sources[path] = path.read_bytes()
+                if whole:
+                    (root / "lib").mkdir(exist_ok=True)
+                    (root / "lib" / package).symlink_to(root / package)
+                else:
+                    link(root / "lib", package, root / package)
+            for name, text in files.items():
+                (root / "app" / name).parent.mkdir(parents=True, exist_ok=True)
+                (root / "app" / name).write_text(HEAD + text, "utf-8")
+            _, names = prepare(root / "app/app.py", root / "tmp", root / "lib")
+            for path, source in sources.items():
+                self.assertEqual(path.read_bytes(), source, "an installed file changed")
+            changed = {path: shown for path, shown in names if root / "lib" in path.parents}
+            for path, shown in changed.items():
+                self.assertFalse(path.is_symlink())
+                self.assertIn(shown, sources)
+                self.assertEqual(path.read_text("utf-8").count("\n"), sources[shown].decode().count("\n"))
+            return {path.relative_to(root / "lib").as_posix(): path.read_text("utf-8").replace("\r", "~")
+                    for path in changed}
+
+    def test_package_files_are_copied_and_changed(self):
+        app = {"app.py": "from media_library import Media\n"}
+        out = self.build(app)
+        self.assertEqual(set(out), {"shop/schemas.codon", "media_library/schemas.codon"})
+        media = out["media_library/schemas.codon"]
+        for name, text in out.items():
+            ast.parse(text.replace("~", "\n"), name)
+        self.assertIn("def __xito__(self, *, id: int, tags: List[str] = List[str](), limit: int = LIMIT): pass", media)
+        self.assertIn("def __init__(self, *, id: int, media: List[MediaOut]):", media)
+        self.assertIn("Media is not a model", media[media.index("class Bad"):media.index("class Holder")])
+        self.assertIn("compile_error(", media[media.index("class Holder"):])
+
+    def test_a_linked_directory(self):
+        packages = {"shop": {"__init__.codon": "from .sub.schemas import S\n", "sub/__init__.codon": "",
+                             "sub/schemas.py": "from xitoapi import BaseModel\nclass S(BaseModel): id: int\n"}}
+        self.assertEqual(set(self.build({"app.py": "from shop import S\n"}, packages, whole=True)),
+                         {"shop/sub/schemas.py"})
+
+    def test_packages_without_models_stay(self):
+        packages = {"shop": {"__init__.py": "class Table: pass\n"}}
+        self.assertEqual(self.build({"app.py": "from shop import Table\n"}, packages), {})
+        self.assertEqual(self.build({"app.py": "x = 1\n"}), {})
+
+    def test_the_same_name_in_app_and_package(self):
+        out = self.body("import media_library\nclass MediaOut(BaseModel): id: str\n"
+                        "class B(media_library.schemas.Album): pass\nclass C(MediaOut): pass\n")
+        self.assertIn("media: List[_xito_media_library_schemas_MediaOut]", out)
+        self.assertIn("def __init__(self, *, id: str):", out[out.index("class C("):])
+
+    def test_isinstance_in_a_package(self):
+        packages = {"shop": {"__init__.py": "from xitoapi import BaseModel\nclass S(BaseModel): id: int\n"
+                                            "def is_s(x): return isinstance(x, S)\n"}}
+        with self.assertRaisesRegex(BuildError, "__init__.py:3: .*isinstance with S"):
+            self.build({"app.py": "from shop import S\nclass T(S): pass\n"}, packages)
+        self.assertEqual(set(self.build({"app.py": "from shop import S\n"}, packages)), {"shop/__init__.codon"})
+
+    def test_an_app_on_python(self):
+        """It has no build directory, so the packages are found as Python finds them."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp).resolve()
+            self.library(root)
+            (root / "app").mkdir()
+            file = root / "app/app.py"
+            sys.path.insert(0, str(root))
+            self.addCleanup(sys.path.remove, str(root))
+            route = '@app.post("/")\ndef f(m: {0}) -> {0}: return m\n'
+            file.write_text(f"{HEAD}from media_library import MediaOut\n{route.format('MediaOut')}", "utf-8")
+            check(file)
+            file.write_text(f"{HEAD}from media_library import Media\n{route.format('Media')}", "utf-8")
+            with self.assertRaisesRegex(BuildError, "Media is not a model"):
+                check(file)
 
     def test_use_as_json(self):
         head = "import shop\nimport not_installed\nclass A(shop.Table): id: int\nclass U(not_installed.M): id: int\n"
@@ -380,9 +498,11 @@ class Packages(Case):
                 ('def d(u: U): pass\n@app.post("/")\ndef f(x: int = Depends(d)): pass', unclear),
                 ("class C(BaseModel):\n    u: Dict[str, U]", unclear),
                 ('@app.post("/")\ndef f(u: not_installed.M): pass', "cannot tell what not_installed.M is"),
-                ('@app.post("/")\ndef f(u: shop.Schema): pass', "shop.Schema is a model from an installed package"),
-                ('@app.get("/")\ndef f() -> shop.Schemas: pass', "Schema is a model from an installed package"),
-                ("class C(BaseModel):\n    s: shop.Schema", "shop.Schema is a model from an installed package")):
+                ('@app.post("/")\ndef f(a: A): pass', "A is not a model"),
+                ('@app.post("/")\ndef f(a: List[shop.Table]): pass', "shop.Table is not a model"),
+                ('@app.get("/")\ndef f() -> List[A]: pass', "A is not a model"),
+                ('@app.get("/")\ndef f() -> shop.Table: pass', "shop.Table is not a model"),
+                ("class C(BaseModel):\n    a: Optional[A]", "A is not a model")):
             with self.subTest(use):
                 self.fails(head + use, message)
 

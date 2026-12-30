@@ -2,7 +2,7 @@
 and rejects what the first version of XitoAPI leaves out."""
 import ast
 
-from .models import check_type, empty, is_model, lineage, not_created, not_json, unquoted
+from .models import check_type, empty, is_model, not_created, not_json, unquoted
 from .modules import FUNCTIONS, end, start
 
 EXPORTS = {"BaseModel", "Depends", "HTMLResponse", "HTTPException", "JSON", "JSONResponse",
@@ -55,13 +55,13 @@ class Rewriter:
                 return self.type_of(module, expression.slice.elts[0], at)
             return _Type({"typing.List": "list", "builtins.list": "list",
                           "typing.Dict": "dict", "builtins.dict": "dict"}.get(name, ""))
-        symbol = self.app.resolve(module, expression, at)
+        symbol = self.app.definition(self.app.resolve(module, expression, at))
         if symbol is None:
             return _Type("")
         if symbol.value is not None:
             return self.type_of(symbol.module, symbol.value, symbol.node)
         if isinstance(symbol.node, ast.ClassDef):
-            return _Type("model" if lineage(self.app, symbol.module, symbol.node) else "class")
+            return _Type("model" if is_model(self.app, symbol) else "class")
         if symbol.external in RESPONSES:
             return _Type("response")
         return _Type({"builtins.int": "scalar", "builtins.float": "scalar", "builtins.str": "scalar",
@@ -160,7 +160,7 @@ class Rewriter:
 
     def _is_own(self, symbol):
         """Whether this is in the app, not in an installed package."""
-        return symbol.module.app is self.app
+        return not symbol.module.installed
 
     def _dependency(self, module, call, symbol):
         if isinstance(symbol.node, ast.ClassDef):
