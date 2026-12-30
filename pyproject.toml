@@ -1,6 +1,6 @@
 [project]
 name = "xitoapi"
-version = "0.1.1"
+version = "0.1.2"
 description = "FastAPI's API, compiled to a native binary with Codon."
 readme = "README.md"
 license = "MIT"
