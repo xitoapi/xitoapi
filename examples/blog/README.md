@@ -5,9 +5,9 @@ A multi-file blog API built with [XitoAPI](https://github.com/xitoapi/xitoapi) a
 It goes beyond basic single-table CRUD to exercise how XitoAPI and `xitosql` behave in a realistic service:
 - Related tables (`authors`, `posts`, `tags`, `post_tags`, `comments`) with foreign keys and `JOIN` queries
 - Bearer token authentication via `Depends` (`get_db` and `get_current_author` dependencies, and per-resource ownership checks)
-- Transactional multi-statement writes (`POST /posts` and `PATCH /posts/{post_id}` sync tags inside `async with db.transaction() as tx:`)
+- Transactional multi-statement writes (`POST /posts` and `PATCH /posts/{post_id}` sync tags inside `async with db.transaction() as tx:`), which run again after a MySQL deadlock
 - Pagination and multi-filter search (`page`, `per_page`, `author_id`, `published`, `tag`, `q`) plus batch tag loading via `IN (?)`
-- Explicit HTTP error handling (`401`, `403`, `404`, `409` on MySQL error `1062`, `422` validation)
+- Explicit HTTP error handling (`401`, `403`, `404`, `409` on MySQL error `1062`, `422` validation, including the column lengths)
 
 ## Files
 
