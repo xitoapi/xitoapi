@@ -5,22 +5,22 @@ from xito_cli import link
 
 from .functions import rewrite_functions
 from .models import flatten
-from .modules import App, BuildError, uses_xitoapi
+from .modules import App, BuildError, Library, uses_xitoapi
 
-__all__ = ["App", "BuildError", "prepare", "rewrite"]
+__all__ = ["App", "BuildError", "Library", "prepare", "rewrite"]
 
 
 def rewrite(app):
     """The new source of each module of `app`, by path."""
     flat = flatten(app)
-    return rewrite_functions(App(app.file, flat, shown=app.shown))
+    return rewrite_functions(App(app.file, flat, shown=app.shown, library=app.library))
 
 
 def prepare(file, tmp, library):
     """What `xito build` calls. xito_cli.build describes the arguments and the result."""
     if not uses_xitoapi(file):
         return None
-    app = App(file)
+    app = App(file, library=Library(library))
     link(library, "xitoapi", pathlib.Path(__file__).resolve().parent.parent / "xitoapi" / "compiled")
     (library / "xito_build_required.codon").touch()
     names = []

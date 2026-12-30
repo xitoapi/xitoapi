@@ -7,29 +7,58 @@ import ast
 import copy
 import symtable
 
-from .modules import FUNCTIONS, end, is_library, start
+from .modules import FUNCTIONS, Symbol, end, is_library, start
 
-BASE_MODEL = "xitoapi.BaseModel"
-# The only base from another package that is known not to be a BaseModel.
-ORM_MODEL = "xitosql.Model"
+# A package can also import it from the module that defines it.
+BASE_MODELS = {"xitoapi.BaseModel", "xitoapi.models.BaseModel"}
+
+
+def _name(base):
+    return base.value if isinstance(base, ast.Subscript) else base
+
+
+def is_model(app, symbol, below=()):
+    """Whether this is BaseModel or a class that inherits it, in the app or in an installed
+    package. None if that is unclear."""
+    symbol = app.definition(symbol)
+    if symbol is None or symbol in below:
+        return None
+    if symbol.external:
+        return symbol.external in BASE_MODELS
+    if not isinstance(symbol.node, ast.ClassDef):
+        return None
+    found = [is_model(app, app.resolve(symbol.module, _name(base), symbol.node), (*below, symbol))
+             for base in symbol.node.bases]
+    return True if True in found else None if None in found else False
+
+
+def _from_package(app, module, base, at):
+    """Whether a name without a known meaning can come from `from package import *`."""
+    return isinstance(base, ast.Name) and module.scope_of(base.id, at) is None and any(
+        node.names[0].name == "*" and app.find(module, node.level, node.module or "", node) is None
+        and not is_library(Symbol(external=node.module)) for node in module.nodes(ast.ImportFrom))
 
 
 def lineage(app, module, cls, below=()):
     """The (module, class) pairs from the model nearest to BaseModel down to `cls`.
 
-    None if `cls` is not a model.
+    None if `cls` is not known to be a model.
     """
     if (module, cls) in below:
         raise module.error(cls, f"class {cls.name} inherits itself")
     found = None
     for base in cls.bases:
-        name = base.value if isinstance(base, ast.Subscript) else base
+        name = _name(base)
         symbol = app.resolve(module, name, cls)
-        if symbol and symbol.external == BASE_MODEL:
+        if symbol and symbol.external in BASE_MODELS:
             found = []
         elif symbol and isinstance(symbol.node, ast.ClassDef):
             found = lineage(app, symbol.module, symbol.node, (*below, (module, cls))) or found
-        elif symbol is None or not (is_library(symbol) or symbol.external == ORM_MODEL):
+        elif symbol and symbol.external:
+            if is_model(app, symbol):
+                raise module.error(cls, f"the base class {ast.unparse(base)} of {cls.name} is a model from an "
+                                        "installed package, which is not supported yet; define the model in the app")
+        elif symbol or not _from_package(app, module, name, cls):
             raise module.error(cls, f"cannot tell what the base class {ast.unparse(base)} of {cls.name} is")
     if found is None:
         return None
@@ -38,12 +67,61 @@ def lineage(app, module, cls, below=()):
     return [*found, (module, cls)]
 
 
-def is_orm_model(app, module, cls):
-    """Whether `cls` is a table of xitosql's ORM. Codon compiles these as they are."""
-    symbols = [app.resolve(module, base, cls) for base in cls.bases]
-    return any(symbol.external == ORM_MODEL or
-               isinstance(symbol.node, ast.ClassDef) and is_orm_model(app, symbol.module, symbol.node)
-               for symbol in symbols if symbol)
+def not_json(app, module, annotation, at, seen=()):
+    """Why a value of this type cannot be JSON, if a class from an installed package is the reason."""
+    annotation = unquoted(annotation)
+    owners = {part.value for part in ast.walk(annotation) if isinstance(part, ast.Attribute)}
+    for part in ast.walk(annotation):
+        if part in owners or not isinstance(part, (ast.Name, ast.Attribute)):
+            continue
+        symbol = app.resolve(module, part, at)
+        if symbol is None or symbol.package or symbol in seen:
+            continue
+        name, symbol = ast.unparse(part), app.definition(symbol)
+        if symbol is None:
+            return f"cannot tell what {name} is, because its source cannot be followed"
+        if symbol.value is not None:
+            reason = not_json(app, symbol.module, symbol.value, symbol.node, (*seen, symbol))
+            if reason:
+                return reason
+        elif isinstance(symbol.node, ast.ClassDef):
+            model = is_model(app, symbol)
+            if model is None:
+                return f"cannot tell whether {name} is a model, because the source of a base class cannot be followed"
+            if model and symbol.module.app is not app:
+                return f"{name} is a model from an installed package, which is not supported yet"
+    return None
+
+
+def not_created(app, symbol):
+    """Why Depends cannot create an object of this class, if a class from an installed package
+    is the reason. Codon would leave a field that nothing sets empty, without an error."""
+    fields, unclear, installed = {}, None, False
+    waiting, seen = [symbol], set()
+    while waiting:
+        symbol = waiting.pop(0)
+        if symbol.external or symbol in seen:
+            continue
+        seen.add(symbol)
+        installed = installed or symbol.module.app is not app
+        for node in symbol.node.body:
+            if isinstance(node, FUNCTIONS) and node.name == "__init__":
+                return None
+            if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) \
+                    and ast.unparse(_name(node.annotation)).split(".")[-1] not in ("type", "ClassVar", "Literal"):
+                fields.setdefault(node.target.id, node.value)
+        for base in symbol.node.bases:
+            parent = app.definition(app.resolve(symbol.module, _name(base), symbol.node))
+            if parent and (parent.external or isinstance(parent.node, ast.ClassDef)):
+                waiting.append(parent)
+            else:
+                unclear = unclear or ast.unparse(base)
+    if unclear:
+        return f"cannot tell what its base class {unclear} is, so it needs an __init__"
+    unset = next((name for name, value in fields.items() if value is None), None)
+    if installed and unset:
+        return f"it has no __init__, so nothing would set its field {unset}"
+    return None
 
 
 class _Model:
@@ -81,6 +159,9 @@ class _Model:
             if symbol and symbol.external in ("typing.ClassVar", "typing.Annotated"):
                 raise module.error(node, f"model {cls.name}: {ast.unparse(part)} is not supported in a field")
         check_type(app, module, name, annotation, node.value, node)
+        reason = not_json(app, module, annotation, node)
+        if reason:
+            raise module.error(node, f"model {cls.name}: the type of {name} is not supported: {reason}")
         self.fields[name] = node
 
     def _method(self, app, module, cls, node):

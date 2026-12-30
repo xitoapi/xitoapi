@@ -1,5 +1,6 @@
 """Tests the source changes that `xito build` makes to an XitoAPI app."""
 import ast
+import importlib.util
 import pathlib
 import sys
 import tempfile
@@ -7,7 +8,8 @@ import textwrap
 import unittest
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))
-from xitoapi_build import App, BuildError, rewrite
+from xito_cli import link
+from xitoapi_build import App, BuildError, Library, rewrite
 from xitoapi_build.modules import uses_xitoapi
 
 HEAD = """\
@@ -19,21 +21,85 @@ class Item(BaseModel):
     name: str
 """
 
+# An installed package. Codon reads its .py files too, as .codon files.
+PACKAGE = {
+    "__init__.py": """\
+        from .tables import Table, Table as Renamed, Made, Filled, Mixin
+        from .schemas import Schema, Child
+        from .syntax import Native
+        from .stars import *
+        from .missing_later import Gone
+        Alias = Table
+        Id = int
+        Schemas = list[Schema]
+        def connect(): return 1
+        """,
+    "tables.codon": """\
+        class Base:
+            T: type
+        class Table(Base):
+            id: int
+        class Made(Base):
+            id: int
+            def __init__(self, q: str): self.id = len(q)
+        class Filled(Base):
+            id: int = 1
+        class Mixin: pass
+        """,
+    "schemas.py": """\
+        import xitoapi
+        from xitoapi.models import BaseModel as Direct
+        class Schema(xitoapi.BaseModel):
+            id: int
+        class Child(Schema): pass
+        class Other(Direct): pass
+        """,
+    "stars.py": "class Starred: pass\n",
+    "missing_later.py": "from not_installed import Gone\n",
+    "syntax.codon": "from C import puts(cobj)\nclass Native: pass\n",
+}
+# An installed package with a table of another package's ORM, and a schema.
+MEDIA = {
+    "__init__.py": "from .models import Media\nfrom .schemas import MediaOut\n",
+    "models.py": "from shop import Table\nclass Media(Table):\n    id: int\n    path: str\n",
+    "schemas.py": "from xitoapi import BaseModel\nclass MediaOut(BaseModel):\n    id: int\n",
+}
+USES_MEDIA = """\
+from media_library import Media
+async def f(id: int):
+    media = await Media.query().where("id", id).first()
+    return JSONResponse({"path": media.path})
+"""
+
 
 class Case(unittest.TestCase):
     maxDiff = None
+    package = None  # the directory of a real package to use too
+    packages = {"shop": PACKAGE, "media_library": MEDIA}
+
+    def library(self, tmp):
+        """What Codon imports from, with `packages`."""
+        library = tmp / "lib"
+        for package, files in self.packages.items():
+            (tmp / package).mkdir()
+            for name, text in files.items():
+                (tmp / package / name).write_text(textwrap.dedent(text), "utf-8")
+            link(library, package, tmp / package)
+        if self.package:
+            link(library, self.package.name, self.package)
+        return Library(library)
 
     def rewrite(self, files):
         """The new text of each file, with "\\r" shown as "~"."""
         if isinstance(files, str):
             files = {"app.py": files}
         with tempfile.TemporaryDirectory() as tmp:
-            root = pathlib.Path(tmp).resolve()
+            root = pathlib.Path(tmp).resolve() / "app"
             for name, text in files.items():
                 files[name] = textwrap.dedent(text)
                 (root / name).parent.mkdir(parents=True, exist_ok=True)
                 (root / name).write_text(files[name], "utf-8")
-            app = App(root / "app.py", shown=pathlib.Path())
+            app = App(root / "app.py", shown=pathlib.Path(), library=self.library(root.parent))
             out = {path.relative_to(root).as_posix(): text for path, text in rewrite(app).items()}
         for name, text in out.items():
             self.assertEqual(text.count("\n"), files[name].count("\n"), name)
@@ -240,44 +306,153 @@ class Models(Case):
     def test_models_belong_in_py_files(self):
         self.fails({"app.py": "import a\n", "a.codon": "from xitoapi import BaseModel\nclass A(BaseModel): pass\n"},
                    "in a .py file", 2, "a.codon")
-        self.fails({"app.py": "from library import Base\nclass A(Base): pass\n"}, "cannot tell", 2)
 
-    def test_orm_models_stay(self):
+
+
+class Packages(Case):
+    """Classes that come from an installed package."""
+
+    def test_other_classes_stay(self):
         for name, text in {
-                "import": "from xitosql import Model\nclass A(Model):\n    id: int\n",
-                "alias": "from xitosql import Model as M\nclass A(M): id: int\n",
-                "variable": "from xitosql import Model\nBase = Model\nclass A(Base): id: int\n",
-                "module": "import xitosql\nclass A(xitosql.Model): id: int\n",
-                "module alias": "import xitosql as x\nclass A(x.Model): id: int\n",
-                "subclass": "from xitosql import Model\nclass A(Model): id: int\nclass B(A): pass\n"}.items():
+                "import": "from shop import Table\nclass A(Table): id: int\n",
+                "import as": "from shop import Table as T\nclass A(T): id: int\n",
+                "renamed there": "from shop import Renamed\nclass A(Renamed): id: int\n",
+                "variable there": "from shop import Alias\nclass A(Alias): id: int\n",
+                "variable here": "from shop import Table\nBase = Table\nclass A(Base): id: int\n",
+                "module": "import shop\nclass A(shop.Table): id: int\n",
+                "module as": "import shop as s\nclass A(s.Table): id: int\n",
+                "submodule": "from shop.tables import Table\nclass A(Table): id: int\n",
+                "submodule as": "from shop import tables\nclass A(tables.Table): id: int\n",
+                "star here": "from shop import *\nclass A(Table): id: int\n",
+                "star there": "from shop import Starred\nclass A(Starred): id: int\n",
+                "subclass": "from shop import Table\nclass A(Table): id: int\nclass B(A): pass\n",
+                "two bases": "from shop import Table, Mixin\nclass A(Table, Mixin): id: int\n"}.items():
             with self.subTest(name):
                 self.assertEqual(self.body(text), text)
 
-    def test_orm_model_from_another_module(self):
-        out = self.rewrite({"app.py": "from tables import A\nclass B(A): pass\n",
-                            "tables.py": "from xitosql import Model\nclass A(Model): id: int\n"})
-        self.assertEqual(out["app.py"], "from tables import A\nclass B(A): pass\n")
+    def test_a_subclass_in_another_module(self):
+        files = {"app.py": "from tables import A\nclass B(A): pass\n",
+                 "tables.py": "from shop import Table\nclass A(Table): id: int\n"}
+        self.assertEqual(self.rewrite(dict(files)), files)
 
-    def test_other_external_bases_are_rejected(self):
-        for text, line in (("from other import Model\nclass A(Model): pass", 2),
-                           ("import other\nclass A(other.Model): pass", 2),
-                           ("import other as xitosql\nclass A(xitosql.Model): pass", 2),
-                           ("from xitosql import Database\nclass A(Database): pass", 2),
-                           ("from xitosql import Model\nfrom other import Mixin\nclass A(Model, Mixin): pass", 3)):
+    def test_a_table_defined_in_a_package(self):
+        self.assertEqual(self.body(USES_MEDIA), USES_MEDIA)
+        self.body(USES_MEDIA.replace("async def", '@app.get("/")\nasync def'))
+        text = "from media_library import Media\nclass Video(Media): seconds: int\n"
+        self.assertEqual(self.body(text), text)
+        self.fails("from media_library import MediaOut\nclass VideoOut(MediaOut): seconds: int\n",
+                   "is a model from an installed package, which is not supported yet", 2)
+        self.fails('from media_library import MediaOut\n@app.post("/")\ndef f(media: MediaOut): pass\n',
+                   "MediaOut is a model from an installed package, which is not supported yet", 3)
+
+    def test_unknown_classes_stay(self):
+        for text in ("from not_installed import Model\nclass A(Model): id: int\n",
+                     "from not_installed import *\nclass A(Model): id: int\n",
+                     "import not_installed\nclass A(not_installed.Model): id: int\n",
+                     "from shop import Gone\nclass A(Gone): id: int\n",
+                     "from shop import Nothing\nclass A(Nothing): id: int\n",
+                     "from shop import Native\nclass A(Native): id: int\n"):
             with self.subTest(text):
-                self.fails(text, "cannot tell what the base class", line)
+                self.assertEqual(self.body(text), text)
 
-    def test_orm_models_are_not_schemas(self):
-        orm = "from xitosql import Model\nclass A(Model): id: int\nclass B(A): pass\n"
+    def test_models_are_rejected(self):
+        for text in ("from shop import Schema\nclass A(Schema): pass",
+                     "from shop import Child\nclass A(Child): pass",
+                     "from shop.schemas import Other\nclass A(Other): pass",
+                     "from shop import *\nclass A(Child): pass"):
+            with self.subTest(text):
+                self.fails(text, "is a model from an installed package, which is not supported yet; "
+                                 "define the model in the app", 2)
+
+    def test_use_as_json(self):
+        head = "import shop\nimport not_installed\nclass A(shop.Table): id: int\nclass U(not_installed.M): id: int\n"
+        unclear = "cannot tell whether U is a model"
         for use, message in (
-                ('@app.get("/")\ndef f() -> B: pass', "B is not supported as a response type"),
+                ('@app.get("/")\ndef f() -> A: pass', "A is not supported as a response type"),
                 ('@app.get("/", response_model=A)\ndef f(): pass', "A is not supported as a response type"),
                 ('@app.get("/")\ndef f() -> Optional[A]: pass', "Optional[A] is not supported as a response type"),
-                ('@app.get("/")\ndef f(a: A = Depends()): pass', "the ORM model A is not supported as a dependency"),
-                ('@app.get("/")\ndef f(a=Depends(B)): pass', "the ORM model B is not supported as a dependency"),
-                ("class C(Item, A): pass", "only one base class")):
+                ("class C(Item, A): pass", "only one base class"),
+                ('@app.get("/")\ndef f() -> U: pass', unclear),
+                ('@app.get("/", response_model=List[U])\ndef f(): pass', unclear),
+                ('@app.post("/")\ndef f(u: U): pass', unclear),
+                ('@app.post("/")\ndef f(u: Optional["U"] = None): pass', unclear),
+                ('Us = List[U]\n@app.post("/")\ndef f(u: Us): pass', unclear),
+                ('def d(u: U): pass\n@app.post("/")\ndef f(x: int = Depends(d)): pass', unclear),
+                ("class C(BaseModel):\n    u: Dict[str, U]", unclear),
+                ('@app.post("/")\ndef f(u: not_installed.M): pass', "cannot tell what not_installed.M is"),
+                ('@app.post("/")\ndef f(u: shop.Schema): pass', "shop.Schema is a model from an installed package"),
+                ('@app.get("/")\ndef f() -> shop.Schemas: pass', "Schema is a model from an installed package"),
+                ("class C(BaseModel):\n    s: shop.Schema", "shop.Schema is a model from an installed package")):
             with self.subTest(use):
-                self.fails(orm + use, message)
+                self.fails(head + use, message)
+
+    def test_use_as_a_dependency(self):
+        head = "import shop\nimport not_installed\nclass A(shop.Table): id: int\nclass U(not_installed.M): pass\n"
+        route = '@app.get("/")\ndef f('
+        for parameter, message in (
+                ("a: A = Depends()", "A is not supported as a dependency: it has no __init__, "
+                                     "so nothing would set its field id"),
+                ("a=Depends(A)", "nothing would set its field id"),
+                ("a: Annotated[A, Depends()]", "nothing would set its field id"),
+                ("a: shop.Table = Depends()", "nothing would set its field id"),
+                ("a=Depends(shop.Table)", "nothing would set its field id"),
+                ("a: U = Depends()", "cannot tell what its base class not_installed.M is"),
+                ("a: not_installed.M = Depends()", "cannot tell what not_installed.M is"),
+                ("a: shop.Schema = Depends()", "the model Schema is not supported as a dependency"),
+                ("a=Depends(shop.Schema)", "the model Schema is not supported as a dependency")):
+            with self.subTest(parameter):
+                self.fails(head + route + parameter + "): pass", message)
+
+    def test_dependencies_that_work(self):
+        head = ("import shop\nimport not_installed\nfrom shop import Id, Made\n"
+                "class B(Made): pass\n"
+                "class U(not_installed.M):\n    id: int\n    def __init__(self, id: int): self.id = id\n"
+                "def get() -> shop.Table: return shop.Table()\n")
+        for parameter in ("a: Made = Depends()", "a: B = Depends()", "a: shop.Filled = Depends()",
+                          "a: shop.Made = Depends(shop.Made)", "a: U = Depends()", "a: shop.Table = Depends(get)",
+                          "a: int = Depends(shop.connect)", "a: int = Depends(not_installed.connect)", "a: Id = 1"):
+            text = f"{head}def f({parameter}): pass\n"
+            with self.subTest(parameter):
+                self.assertEqual(self.body(f'{text}app.get("/")(f)\n'), f'{text}app.get("/")(f)\n')
+                self.body(f'{head}@app.get("/")\ndef f({parameter}): pass\n')
+
+    def test_fields_of_an_installed_base_are_declared(self):
+        text = ("import shop\nclass A(shop.Table):\n    def __init__(self, id: int): self.id = id\n"
+                "def f(a: A = Depends()): pass\n")
+        self.assertEqual(self.body(text), text)
+
+    def test_no_library(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            file = pathlib.Path(tmp).resolve() / "app.py"
+            file.write_text("from shop import Table\nclass A(Table): pass\n", "utf-8")
+            self.assertEqual(rewrite(App(file))[file], file.read_text("utf-8"))
+
+
+@unittest.skipUnless(importlib.util.find_spec("xitosql"), "xitosql is not installed")
+class Xitosql(Case):
+    packages = {"media_library": {
+        **MEDIA, "models.py": "from xitosql import Model\nclass Media(Model):\n    id: int\n    path: str\n"}}
+    HEAD = "from xitosql import Database, Model\nclass A(Model):\n    id: int\n    name: str\n"
+
+    @property
+    def package(self):
+        return pathlib.Path(importlib.util.find_spec("xitosql").submodule_search_locations[0])
+
+    def test_orm_models_stay(self):
+        text = self.HEAD + ('@app.get("/")\nasync def f(db: Database = Depends(get_db)):\n'
+                            "    return JSONResponse([row.id for row in await A.query().get()])\n")
+        self.assertIn(self.HEAD, self.body(text))
+
+    def test_a_table_defined_in_a_package(self):
+        self.assertEqual(self.body(USES_MEDIA), USES_MEDIA)
+        self.fails('from media_library import Media\n@app.get("/")\ndef f(media: Media = Depends()): pass\n',
+                   "nothing would set its field id")
+
+    def test_orm_models_are_not_schemas(self):
+        for use, message in (('def f() -> A: pass', "A is not supported as a response type"),
+                             ('def f(a: A = Depends()): pass', "nothing would set its field id")):
+            with self.subTest(use):
+                self.fails(f'{self.HEAD}@app.get("/")\n{use}', message)
 
 
 class Functions(Case):

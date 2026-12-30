@@ -223,19 +223,20 @@ def uses_xitoapi(file):
 
 class App:
     """The modules that `file` reaches by import. `sources` replaces the text of files,
-    and `shown` is the directory in messages."""
+    `shown` is the directory in messages, and `library` has the installed packages."""
 
-    def __init__(self, file, sources=None, shown=None):
+    _outside = ("xito", "xitoapi")
+
+    def __init__(self, file, sources=None, shown=None, library=None):
         self.file = pathlib.Path(file).resolve()
         self.root = self.file.parent
         self.shown = pathlib.Path(file).parent if shown is None else shown
         self._sources = sources or {}
+        self.library = library
         self.modules = {}
         self._load(self.file)
 
-    def _load(self, path):
-        if path in self.modules:
-            return
+    def _read(self, path):
         name = self.shown / path.relative_to(self.root)
         source = self._sources.get(path)
         if source is None:
@@ -243,7 +244,14 @@ class App:
                 source = path.read_text("utf-8")
             except UnicodeDecodeError:
                 raise BuildError(name, 1, "not UTF-8") from None
-        module = self.modules[path] = Module(path, name, source)
+        module = Module(path, name, source)
+        module.app = self
+        return module
+
+    def _load(self, path):
+        if path in self.modules:
+            return
+        module = self.modules[path] = self._read(path)
         for node in module.nodes(ast.Import):
             for alias in node.names:
                 target = self.find(module, 0, alias.name)
@@ -262,7 +270,7 @@ class App:
     def submodule(self, module, node, name):
         """The file of `name` in `from package import name` if that is a module of the app."""
         dotted = f"{node.module}.{name}" if node.module else name
-        if name == "*" or not node.level and dotted.split(".")[0] in ("xito", "xitoapi"):
+        if name == "*" or not node.level and dotted.split(".")[0] in self._outside:
             return None
         place = self._place(module, node.level, node.module or "", node)
         package = _file(place / "__init__")
@@ -275,7 +283,7 @@ class App:
     def find(self, module, level, name, node=None):
         """The file of an imported module, or None if it is not part of the app."""
         parts = name.split(".") if name else []
-        if level == 0 and parts[0] in ("xito", "xitoapi"):
+        if level == 0 and parts[0] in self._outside:
             return None
         place = self._place(module, level, name, node)
         found = _file(place / "__init__") or _file(place)
@@ -298,7 +306,15 @@ class App:
 
     def resolve(self, module, expression, at=None):
         """The symbol that a name or `a.b` stands for, or None if that is unclear."""
+        if module.app is not self:
+            return module.app.resolve(module, expression, at)
         return self._resolve(module, expression, at or expression, frozenset())
+
+    def definition(self, symbol):
+        """`symbol`, or what it stands for in an installed package. None if that cannot be followed."""
+        if symbol is None or not symbol.external or is_library(symbol):
+            return symbol
+        return self.library.lookup(symbol.external) if self.library else None
 
     def _resolve(self, module, expression, at, seen):
         if isinstance(expression, ast.Name):
@@ -337,11 +353,14 @@ class App:
             target = self.find(module, node.level, node.module or "", node)
             if target is None:
                 return Symbol(external=f"{node.module}.{alias.name}")
-            return self._global(self.modules[target], alias.name, seen)
+            return self._global(self._module(target), alias.name, seen)
         symbol = Symbol(module, node)
         if isinstance(symbol.value, (ast.Name, ast.Attribute)):
             return self._resolve(module, symbol.value, node, seen)
         return symbol
+
+    def _module(self, path):
+        return self.modules[path]
 
     def member(self, path, name):
         """The symbol of a global name in the module at `path`."""
@@ -364,8 +383,12 @@ class App:
             if node.names[0].name == "*" and (module, node) not in seen:
                 target = self.find(module, node.level, node.module, node)
                 if target is None:
-                    continue
-                found = self._global(self.modules[target], name, seen | {(module, node)})
+                    dotted = f"{node.module}.{name}"
+                    found = self.library.lookup(dotted) if self.library else None
+                    if found and not found.external:
+                        return Symbol(external=dotted)
+                else:
+                    found = self._global(self._module(target), name, seen | {(module, node)})
                 if found and not found.external.startswith("builtins."):
                     return found
         if name in _TYPING:
@@ -385,6 +408,64 @@ class App:
         while common < len(here) and common < len(parts) - 1 and here[common] == parts[common]:
             common += 1
         return "." * (len(here) - common + 1) + ".".join(parts[common:])
+
+
+class Library(App):
+    """The installed packages in the directory that Codon imports from. It only reads them,
+    and only the files that a name leads to."""
+
+    _outside = ("xitoapi",)
+
+    def __init__(self, root):
+        self.root = self.shown = pathlib.Path(root)
+        self._sources = {}
+        self.library = self
+        self.modules = {}
+        self._found = {}
+
+    def _load(self, path):
+        if path not in self.modules:
+            self.modules[path] = self._read(path)
+
+    def _module(self, path):
+        self._load(path)
+        return self.modules[path]
+
+    def resolve(self, module, expression, at=None):
+        try:
+            return super().resolve(module, expression, at)
+        except (BuildError, ValueError):  # such as syntax that only Codon has
+            return None
+
+    def lookup(self, dotted):
+        """What `dotted` stands for, or None if its source is not here or cannot be followed."""
+        if dotted not in self._found:
+            try:
+                self._found[dotted] = self._lookup(*dotted.split("."))
+            except (BuildError, ValueError):
+                self._found[dotted] = None
+        return self._found[dotted]
+
+    def _lookup(self, package, *names):
+        symbol = Symbol(package=(package,))
+        for name in names:
+            if symbol.external:
+                symbol = Symbol(external=f"{symbol.external}.{name}")
+            else:
+                symbol = self._member(symbol.package, name, frozenset()) if symbol.package else None
+            if symbol is None:
+                return None
+        return None if symbol.external and not is_library(symbol) else symbol
+
+    def _member(self, package, name, seen):
+        path = self.find(None, 0, ".".join(package))
+        found = self._global(self._module(path), name, seen) if path else None
+        if found and not found.external.startswith("builtins."):
+            return found
+        inner = (*package, name)
+        if self.find(None, 0, ".".join(inner)) or self.root.joinpath(*inner).is_dir():
+            return Symbol(package=inner)
+        return None
 
 
 def _file(place):

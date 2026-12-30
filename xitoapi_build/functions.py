@@ -2,7 +2,7 @@
 and rejects what the first version of XitoAPI leaves out."""
 import ast
 
-from .models import check_type, empty, is_orm_model, lineage, unquoted
+from .models import check_type, empty, is_model, lineage, not_created, not_json, unquoted
 from .modules import FUNCTIONS, end, start
 
 EXPORTS = {"BaseModel", "Depends", "HTMLResponse", "HTTPException", "JSON", "JSONResponse",
@@ -154,16 +154,23 @@ class Rewriter:
         if not isinstance(target, (ast.Name, ast.Attribute)):
             raise module.error(call, f"Depends({ast.unparse(target)}): only a top-level function or a class "
                                      "is supported, not one that another call returns")
-        symbol = self.app.resolve(module, target)
-        if symbol and symbol.node:
+        symbol = self.app.definition(self.app.resolve(module, target))
+        if symbol and symbol.node and (self._is_own(symbol) or isinstance(symbol.node, ast.ClassDef)):
             self._dependency(module, call, symbol)
+
+    def _is_own(self, symbol):
+        """Whether this is in the app, not in an installed package."""
+        return symbol.module.app is self.app
 
     def _dependency(self, module, call, symbol):
         if isinstance(symbol.node, ast.ClassDef):
-            if not symbol.module.is_codon and lineage(self.app, symbol.module, symbol.node):
+            if is_model(self.app, symbol) and not (self._is_own(symbol) and symbol.module.is_codon):
                 raise module.error(call, f"the model {symbol.node.name} is not supported as a dependency")
-            if is_orm_model(self.app, symbol.module, symbol.node):
-                raise module.error(call, f"the ORM model {symbol.node.name} is not supported as a dependency")
+            reason = not_created(self.app, symbol)
+            if reason:
+                raise module.error(call, f"{symbol.node.name} is not supported as a dependency: {reason}")
+            if not self._is_own(symbol):
+                return
         elif not isinstance(symbol.node, FUNCTIONS) or symbol.module.scope_of(
                 symbol.node.name, symbol.node) is not symbol.module.tree:
             raise module.error(call, f"{ast.unparse(call)}: only a top-level function or a class is supported")
@@ -231,13 +238,17 @@ class Rewriter:
                         if isinstance(inner, ast.ClassDef):
                             inner = next((node for node in inner.body if isinstance(node, FUNCTIONS)
                                           and node.name == "__init__"), None)
-                        if inner is not None and not symbol.module.is_codon:
+                        if inner is not None and self._is_own(symbol) and not symbol.module.is_codon:
                             visit(symbol.module, inner, int(inner is not symbol.node))
                     continue
                 if argument.annotation is None:
                     raise module.error(argument, f"{function.name}: the parameter {argument.arg} needs a type")
                 if annotated is None:
                     check_type(self.app, module, argument.arg, unquoted(argument.annotation), default, argument)
+                reason = not_json(self.app, module, argument.annotation, function)
+                if reason:
+                    raise module.error(argument, f"{function.name}: the type of {argument.arg} "
+                                                 f"is not supported: {reason}")
                 kind = self._kind(module, argument.annotation, function)
                 if marker is None and kind in ("model", "list", "dict") \
                         and f"{{{argument.arg}}}" not in (path or ""):
@@ -257,7 +268,11 @@ class Rewriter:
             if symbol and symbol.value is not None:
                 module, function, expression = symbol.module, symbol.node, symbol.value
             expression = expression.slice.elts[0]
-        symbol = self.app.resolve(module, expression, function) if expression else None
+        named = self.app.resolve(module, expression, function) if expression else None
+        symbol = self.app.definition(named)
+        if named and symbol is None:
+            raise module.error(function, f"Depends() for {argument.arg}: cannot tell what {ast.unparse(expression)} "
+                                         "is, because its source cannot be followed")
         if symbol is None or not isinstance(symbol.node, ast.ClassDef):
             raise module.error(function, f"Depends() without a function needs a class as the type of {argument.arg}")
         return symbol
@@ -391,7 +406,7 @@ class Rewriter:
         names = {node.target.id for node in cls.body
                  if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name)}
         for base in cls.bases:
-            symbol = self.app.resolve(module, base, cls)
+            symbol = self.app.definition(self.app.resolve(module, base, cls))
             if symbol and isinstance(symbol.node, ast.ClassDef):
                 names |= self._declared(symbol.module, symbol.node)
         return names
@@ -425,6 +440,10 @@ class Rewriter:
                 continue
             given = next((k for k in decorator.keywords if k.arg == "response_model"), None)
             model = given.value if given else function.returns
+            reason = model is not None and not_json(self.app, module, model, decorator)
+            if reason:
+                raise module.error(decorator, f"{function.name}: {ast.unparse(model)} is not supported "
+                                              f"as a response type: {reason}")
             kind = self.type_of(module, model, decorator).kind if model is not None else "none"
             if kind == "optional":
                 inner = self.type_of(module, self.type_of(module, model, decorator).inner, decorator).kind
